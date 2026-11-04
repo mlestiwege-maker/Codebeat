@@ -1,0 +1,1 @@
+{"created_at": 1776340622, "samples": 16, "threshold": 0.74, "method": "opencv_haar_hog_cosine_multi", "max_faces": 2, "enrolled_faces": 2, "note": "Threshold adjusted for highly reliable real-world authentication", "updated_at": 1777035635}

@@ -35,10 +35,14 @@ std::string Brain::process(const std::string& input) {
 
     // Keyword-based responses
     if (containsWord(cleaned, "hello") || containsWord(cleaned, "hi")) 
-        return "Hello! I am Codebeat, your assistant.";
+        return "Hello Sir — I am Codebeat, your assistant, and I am ready to help.";
 
     if (containsWord(cleaned, "who are you") || containsWord(cleaned, "your name")) 
-        return "I am Codebeat, designed to assist you.";
+        return "I am Codebeat, your assistant. I was created by Mr Mufutumari, and I know you as Sir or Mr Mufutumari.";
+
+    if (containsWord(cleaned, "who created you") || containsWord(cleaned, "who made you") ||
+        containsWord(cleaned, "who built you") || containsWord(cleaned, "who are your creators"))
+        return "I was created by Mr Mufutumari. I know you as Sir or Mr Mufutumari.";
 
     if (containsWord(cleaned, "how are you")) 
         return "I am doing great! How about you?";

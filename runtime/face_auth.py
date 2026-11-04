@@ -16,14 +16,98 @@ def _profile_path() -> Path:
     return root / "data" / "processed" / "face_profile.npz"
 
 
+def _descriptors_path() -> Path:
+    return _profile_path().with_suffix(".descriptors.npy")
+
+
+def _meta_path() -> Path:
+    return _profile_path().with_suffix(".meta.json")
+
+
 def _load_profile(path: Path) -> tuple[list[np.ndarray], dict] | tuple[None, None]:
+    desc_path = _descriptors_path()
+    meta_path_file = _meta_path()
+
+    if desc_path.exists():
+        descriptors = _load_descriptors_safe(desc_path)
+        meta = _load_meta_safe(meta_path_file) if meta_path_file.exists() else {}
+        if descriptors:
+            return descriptors, meta
+
     if not path.exists():
         return None, None
-    data = np.load(str(path), allow_pickle=True)
+
+    descriptors, meta = _load_profile_npz(path)
+    if not descriptors:
+        return None, None
+
+    _save_descriptors_safe(desc_path, descriptors)
+    _save_meta_safe(meta_path_file, meta)
+
+    return descriptors, meta
+
+
+def _load_descriptors_safe(desc_path: Path) -> list[np.ndarray]:
+    try:
+        arr = np.load(str(desc_path), allow_pickle=False)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        descriptors: list[np.ndarray] = []
+        for row in arr:
+            r = np.asarray(row, dtype=np.float32).reshape(-1)
+            if r.size == 0:
+                continue
+            n = float(np.linalg.norm(r))
+            if n > 1e-8:
+                descriptors.append(r / n)
+        return descriptors
+    except Exception:
+        return []
+
+
+def _load_meta_safe(meta_path: Path) -> dict:
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_descriptors_safe(desc_path: Path, descriptors: list[np.ndarray]) -> None:
+    try:
+        arr = np.stack(descriptors, axis=0).astype(np.float32)
+        np.save(str(desc_path), arr, allow_pickle=False)
+    except Exception:
+        pass
+
+
+def _save_meta_safe(meta_path: Path, meta: dict) -> None:
+    try:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+    except Exception:
+        pass
+
+
+def _load_profile_npz(path: Path) -> tuple[list[np.ndarray], dict]:
+    try:
+        with open(path, "rb") as f:
+            header = f.read(8)
+            if header[:2] not in (b"\x93NUMPY", b"PK"):
+                return [], {}
+    except Exception:
+        return [], {}
+
+    try:
+        data = np.load(str(path), allow_pickle=False)
+    except ValueError:
+        try:
+            data = np.load(str(path), allow_pickle=True)
+        except Exception:
+            return [], {}
 
     descriptors: list[np.ndarray] = []
 
-    # Backward compatibility for old single-descriptor profiles.
     single = data.get("descriptor")
     if single is not None:
         s = np.asarray(single, dtype=np.float32).reshape(-1)
@@ -46,9 +130,8 @@ def _load_profile(path: Path) -> tuple[list[np.ndarray], dict] | tuple[None, Non
                 descriptors.append(r / n)
 
     if not descriptors:
-        return None, None
+        return [], {}
 
-    # Deduplicate in case mixed-format saves included same profile twice.
     dedup: list[np.ndarray] = []
     for d in descriptors:
         if not dedup:
@@ -64,6 +147,7 @@ def _load_profile(path: Path) -> tuple[list[np.ndarray], dict] | tuple[None, Non
             meta = json.loads(str(meta_blob.item()))
         except Exception:
             meta = {}
+
     return dedup, meta
 
 
@@ -101,9 +185,10 @@ def _extract_descriptor(gray: np.ndarray, cascade: cv2.CascadeClassifier) -> np.
 
 def _detect_faces(gray: np.ndarray, cascade: cv2.CascadeClassifier):
     passes = [
-        (1.10, 6, (90, 90)),
-        (1.08, 5, (72, 72)),
-        (1.06, 4, (56, 56)),
+        (1.15, 3, (48, 48)),
+        (1.12, 3, (40, 40)),
+        (1.10, 2, (32, 32)),
+        (1.08, 2, (24, 24)),
     ]
 
     for scale, neighbors, min_size in passes:
@@ -122,7 +207,7 @@ def _detect_faces(gray: np.ndarray, cascade: cv2.CascadeClassifier):
         faces = cascade.detectMultiScale(
             enhanced,
             scaleFactor=scale,
-            minNeighbors=max(3, neighbors - 1),
+            minNeighbors=max(1, neighbors - 1),
             minSize=min_size,
         )
         if len(faces) > 0:
@@ -198,6 +283,8 @@ def main() -> int:
         except ValueError:
             pass
 
+    threshold = max(0.80, min(0.95, threshold))
+
     cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     cascade = cv2.CascadeClassifier(cascade_path)
     if cascade.empty():
@@ -222,10 +309,10 @@ def main() -> int:
         print(f"Could not open camera device. Tried indexes: {tried}", file=sys.stderr)
         return 3
 
-    timeout_sec = 8.0
+    timeout_sec = 20.0
     deadline = time.time() + timeout_sec
     matched_frames = 0
-    required_matches = 3 if threshold < 0.80 else 2
+    required_matches = 2
     best_score = -1.0
 
     try:
@@ -250,8 +337,14 @@ def main() -> int:
                     print(f"Owner face recognized (camera {opened_idx}, probe_face_hits={probe_hits}/12)")
                     return 0
             else:
-                # Decay quickly so non-owner or unstable frames cannot pass.
-                matched_frames = max(0, matched_frames - 2)
+                # Decay more slowly for moderate-to-high thresholds
+                # to allow for borderline matches and real-world variation
+                if threshold >= 0.85:
+                    matched_frames = max(0, matched_frames - 1)
+                elif threshold >= 0.78:
+                    matched_frames = max(0, matched_frames - 1)
+                else:
+                    matched_frames = max(0, matched_frames - 2)
 
         print(
             f"Face did not match enrolled owner profile (best={best_score:.3f}, need>={threshold:.3f}).",

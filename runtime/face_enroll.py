@@ -18,11 +18,88 @@ def _profile_path() -> Path:
     return out / "face_profile.npz"
 
 
+def _descriptors_path() -> Path:
+    return _profile_path().with_suffix(".descriptors.npy")
+
+
+def _meta_path() -> Path:
+    return _profile_path().with_suffix(".meta.json")
+
+
 def _load_existing_profile(path: Path) -> tuple[list[np.ndarray], dict]:
+    desc_path = _descriptors_path()
+    meta_path_file = _meta_path()
+
+    if desc_path.exists():
+        descriptors = _load_descriptors_safe(desc_path)
+        meta = _load_meta_safe(meta_path_file) if meta_path_file.exists() else {}
+        return descriptors, meta
+
     if not path.exists():
         return [], {}
 
-    data = np.load(str(path), allow_pickle=True)
+    return _load_profile_npz(path)
+
+
+def _load_descriptors_safe(desc_path: Path) -> list[np.ndarray]:
+    try:
+        arr = np.load(str(desc_path), allow_pickle=False)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        descriptors: list[np.ndarray] = []
+        for row in arr:
+            r = np.asarray(row, dtype=np.float32).reshape(-1)
+            if r.size == 0:
+                continue
+            n = float(np.linalg.norm(r))
+            if n > 1e-8:
+                descriptors.append(r / n)
+        return descriptors
+    except Exception:
+        return []
+
+
+def _load_meta_safe(meta_path: Path) -> dict:
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_descriptors_safe(desc_path: Path, descriptors: list[np.ndarray]) -> None:
+    try:
+        arr = np.stack(descriptors, axis=0).astype(np.float32)
+        np.save(str(desc_path), arr, allow_pickle=False)
+    except Exception:
+        pass
+
+
+def _save_meta_safe(meta_path: Path, meta: dict) -> None:
+    try:
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta, f)
+    except Exception:
+        pass
+
+
+def _load_profile_npz(path: Path) -> tuple[list[np.ndarray], dict]:
+    try:
+        with open(path, "rb") as f:
+            header = f.read(8)
+            if header[:2] not in (b"\x93NUMPY", b"PK"):
+                return [], {}
+    except Exception:
+        return [], {}
+
+    try:
+        data = np.load(str(path), allow_pickle=False)
+    except ValueError:
+        try:
+            data = np.load(str(path), allow_pickle=True)
+        except Exception:
+            return [], {}
+
     meta: dict = {}
     meta_blob = data.get("meta")
     if meta_blob is not None:
@@ -33,7 +110,6 @@ def _load_existing_profile(path: Path) -> tuple[list[np.ndarray], dict]:
 
     descriptors: list[np.ndarray] = []
 
-    # Backward compatibility with old single-descriptor profiles.
     single = data.get("descriptor")
     if single is not None:
         s = np.asarray(single, dtype=np.float32).reshape(-1)
@@ -55,7 +131,6 @@ def _load_existing_profile(path: Path) -> tuple[list[np.ndarray], dict]:
             if n > 1e-8:
                 descriptors.append(r / n)
 
-    # Deduplicate any overlap from mixed old/new saves.
     dedup: list[np.ndarray] = []
     for d in descriptors:
         if not dedup:
@@ -70,9 +145,10 @@ def _load_existing_profile(path: Path) -> tuple[list[np.ndarray], dict]:
 def _detect_faces(gray: np.ndarray, cascade: cv2.CascadeClassifier):
     # Multi-pass detect to be more tolerant to lighting/angle variation.
     passes = [
-        (1.10, 6, (90, 90)),
-        (1.08, 5, (72, 72)),
-        (1.06, 4, (56, 56)),
+        (1.15, 3, (48, 48)),
+        (1.12, 3, (40, 40)),
+        (1.10, 2, (32, 32)),
+        (1.08, 2, (24, 24)),
     ]
 
     for scale, neighbors, min_size in passes:
@@ -85,14 +161,13 @@ def _detect_faces(gray: np.ndarray, cascade: cv2.CascadeClassifier):
         if len(faces) > 0:
             return faces
 
-    # Try contrast-enhanced image as fallback.
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(gray)
     for scale, neighbors, min_size in passes:
         faces = cascade.detectMultiScale(
             enhanced,
             scaleFactor=scale,
-            minNeighbors=max(3, neighbors - 1),
+            minNeighbors=max(1, neighbors - 1),
             minSize=min_size,
         )
         if len(faces) > 0:
@@ -214,8 +289,8 @@ def main() -> int:
         return 3
 
     target_samples = 16
-    timeout_sec = 30.0 if probe_hits < 3 else 18.0
-    min_required_samples = 6 if probe_hits < 3 else 8
+    timeout_sec = 24.0
+    min_required_samples = 6
     deadline = time.time() + timeout_sec
     descriptors: list[np.ndarray] = []
 
@@ -263,7 +338,7 @@ def main() -> int:
         sims = [float(np.dot(d, mean_desc)) for d in descriptors]
         sims_arr = np.array(sims, dtype=np.float32)
         p10 = float(np.percentile(sims_arr, 10)) if sims_arr.size else 0.88
-        calibrated_threshold = max(0.72, min(0.90, p10 - 0.10))
+        calibrated_threshold = max(0.82, min(0.92, p10 - 0.03))
 
         all_descriptors = list(existing_descriptors)
         all_descriptors.append(mean_desc)
@@ -285,9 +360,14 @@ def main() -> int:
             "max_faces": max_faces,
             "enrolled_faces": int(all_stack.shape[0]),
         }
+
+        desc_list = [all_stack[i] for i in range(all_stack.shape[0])]
+        _save_descriptors_safe(_descriptors_path(), desc_list)
+        _save_meta_safe(_meta_path(), meta)
+
         np.savez_compressed(
             profile_path,
-            descriptor=all_stack[0],  # compatibility for old readers
+            descriptor=all_stack[0],
             descriptors=all_stack,
             meta=json.dumps(meta),
         )

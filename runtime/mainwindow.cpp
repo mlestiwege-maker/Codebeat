@@ -6,12 +6,14 @@
 #include <QIcon>
 #include <QPushButton>
 #include <QTextEdit>
+#include <QKeyEvent>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QLabel>
 #include <QCoreApplication>
 #include <QDir>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QTimer>
 #include <QRegularExpression>
 #include <QFrame>
@@ -26,8 +28,41 @@
 #include <QStandardPaths>
 #include <QProcess>
 #include <QStyle>
+#include <QFutureWatcher>
+#include <QtConcurrent>
+#include <QTemporaryFile>
+#include <QMetaObject>
+#include <QTextCursor>
+#include <QTabBar>
+#include <QStackedWidget>
+#include <QToolButton>
+#include <QMouseEvent>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QMap>
+
+#include <utility>
+#include <vector>
+
+#include "runtime/dashboard/theme.hpp"
+#include "runtime/dashboard/title_bar.hpp"
+#include "runtime/dashboard/nav_sidebar.hpp"
+#include "runtime/dashboard/stat_strip.hpp"
+#include "runtime/dashboard/right_rail.hpp"
+#include "runtime/dashboard/bottom_panels.hpp"
+#include "runtime/dashboard/status_bar.hpp"
+#include "runtime/dashboard/files_panel.hpp"
+#include "runtime/dashboard/charts_panel.hpp"
+#include "runtime/dashboard/terminal_panel.hpp"
+#include "runtime/dashboard/system_stats.hpp"
+#include "runtime/dashboard/editor_panel.hpp"
+#include "runtime/dashboard/monitor_panel.hpp"
+#include "runtime/dashboard/info_pages.hpp"
+#include "runtime/dashboard/browser_panel.hpp"
+#include "runtime/dashboard/brain_icon.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <set>
 
 bool MainWindow::launchAny(const QStringList& executables, const QStringList& args) {
@@ -83,6 +118,961 @@ bool MainWindow::applyTtsStyle(const QString& styleName, QString* normalizedStyl
         *normalizedStyle = tts_style_;
     }
     return true;
+}
+
+bool MainWindow::containsShellMetacharacters(const QString& cmd) {
+    static const QRegularExpression dangerous(R"([;|&`$(){}[\]<>!\n\r])");
+    return dangerous.match(cmd).hasMatch();
+}
+
+QString MainWindow::ollamaChatWithTools(const QString& prompt) {
+    if (!ollama_enabled_) {
+        return {};
+    }
+
+    QList<codebeat::ai::ModelRouter::Tool> tools = model_router_.defaultTools();
+
+    QString fullResponse;
+    streaming_in_progress_ = true;
+    streaming_response_.clear();
+    assistant_reply_rendered_ = false;
+
+    QMetaObject::invokeMethod(this, [this]() {
+        if (chatView_ != nullptr) {
+            chatView_->append("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> "
+                             "<span style='color: #bfe9ff; font-style: italic;'>Replying…</span>");
+            assistant_reply_rendered_ = true;
+            auto cursor = chatView_->textCursor();
+            cursor.movePosition(QTextCursor::End);
+            chatView_->setTextCursor(cursor);
+        }
+    }, Qt::QueuedConnection);
+
+    const auto result = model_router_.chatWithTools(
+        prompt,
+        conversation_history_,
+        tools,
+        [this](const QString& token) {
+            streaming_response_ += token;
+            QMetaObject::invokeMethod(this, [this, token]() {
+                if (chatView_ != nullptr) {
+                    if (!assistant_reply_rendered_) {
+                        chatView_->append("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> "
+                                         "<span style='color: #bfe9ff; font-style: italic;'>Replying…</span>");
+                        assistant_reply_rendered_ = true;
+                    }
+                    chatView_->insertPlainText(token);
+                    auto cursor = chatView_->textCursor();
+                    cursor.movePosition(QTextCursor::End);
+                    chatView_->setTextCursor(cursor);
+                }
+            }, Qt::QueuedConnection);
+        },
+        [this](const codebeat::ai::ModelRouter::ToolCall& call) -> QString {
+            return handleToolCall(call.name, call.arguments);
+        }
+    );
+
+    streaming_in_progress_ = false;
+    fullResponse = result;
+    streaming_response_ = fullResponse;
+
+    if (!fullResponse.isEmpty()) {
+        conversation_history_.append(QJsonObject{{"role", "user"}, {"content", prompt}});
+        conversation_history_.append(QJsonObject{{"role", "assistant"}, {"content", fullResponse}});
+        while (conversation_history_.size() > 20) {
+            conversation_history_.removeFirst();
+        }
+    }
+
+    return fullResponse;
+}
+
+QString MainWindow::handleToolCall(const QString& toolName, const QString& arguments) {
+    pushNotification("Codebeat used: " + toolName + (arguments.trimmed().isEmpty() ? "" : " (" + arguments.left(60) + ")"));
+    if (toolName == "run_command") {
+        if (containsShellMetacharacters(arguments)) {
+            return "Error: command contains blocked shell characters.";
+        }
+        QProcess proc;
+        proc.start("/bin/sh", {"-c", arguments});
+        if (!proc.waitForStarted(2000)) {
+            return "Error: failed to start command.";
+        }
+        if (!proc.waitForFinished(15000)) {
+            proc.kill();
+            return "Error: command timed out.";
+        }
+        const auto out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+        const auto err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+            return err.isEmpty() ? QString("Command failed with exit code %1").arg(proc.exitCode()) : err.left(500);
+        }
+        return out.isEmpty() ? "Command completed (no output)." : out.left(2000);
+    }
+
+    if (toolName == "open_url") {
+        const bool ok = QProcess::startDetached("xdg-open", {arguments});
+        return ok ? "Opened URL." : "Failed to open URL.";
+    }
+
+    if (toolName == "search_web") {
+        const auto encoded = QString(arguments).replace(" ", "+");
+        const auto url = "https://www.google.com/search?q=" + encoded;
+        const bool ok = QProcess::startDetached("xdg-open", {url});
+        return ok ? QString("Searched web for: %1").arg(arguments) : "Failed to open web search.";
+    }
+
+    if (toolName == "take_screenshot") {
+        return takeScreenshotAndAnalyze(arguments);
+    }
+
+    if (toolName == "get_system_info") {
+        const auto infoType = arguments.trimmed().toLower();
+        if (infoType == "battery" || infoType == "all") {
+            QProcess proc;
+            proc.start("bash", {"-lc", "upower -i $(upower -e | grep BAT | head -1) 2>/dev/null | grep -E 'state|percentage|time to empty|time to full'"});
+            if (proc.waitForFinished(5000)) {
+                const auto out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+                if (!out.isEmpty()) {
+                    return "Battery: " + out;
+                }
+            }
+            return "Battery info unavailable.";
+        }
+        if (infoType == "processes") {
+            QProcess proc;
+            proc.start("bash", {"-lc", "ps aux --sort=-%cpu | head -20"});
+            if (proc.waitForFinished(5000)) {
+                const auto out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+                return out.isEmpty() ? "No process output." : out.left(2000);
+            }
+            return "Process listing timed out.";
+        }
+        if (infoType == "time") {
+            return QString::fromStdString(tools_.now_time().output);
+        }
+        return "Unknown info_type. Use: battery, processes, time, all.";
+    }
+
+    if (toolName == "read_file") {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const auto absPath = d.absoluteFilePath(arguments);
+        QFile f(absPath);
+        if (!f.exists()) {
+            return "File not found: " + arguments;
+        }
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            return "Cannot read file: " + arguments;
+        }
+        QTextStream in(&f);
+        QString content = in.readAll().trimmed();
+        if (content.size() > 5000) {
+            content = content.left(5000) + "\n... (truncated)";
+        }
+        return content;
+    }
+
+    if (toolName == "list_files") {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const auto target = arguments.trimmed().isEmpty() ? d.absolutePath() : d.absoluteFilePath(arguments);
+        QDir dir(target);
+        if (!dir.exists()) {
+            return "Directory not found: " + (arguments.trimmed().isEmpty() ? QString(".") : arguments);
+        }
+        const auto entries = dir.entryList(QDir::AllEntries | QDir::NoDotAndDotDot, QDir::DirsFirst);
+        return entries.isEmpty() ? "Directory is empty." : entries.join("\n");
+    }
+
+    if (toolName == "search_documents") {
+        return searchDocuments(arguments);
+    }
+
+    if (toolName == "set_reminder") {
+        Reminder r;
+        r.text = arguments;
+        r.due_epoch_secs = QDateTime::currentDateTime().toSecsSinceEpoch() + 3600;
+        reminders_.push_back(r);
+        saveReminders();
+        return QString("Reminder set: %1").arg(arguments);
+    }
+
+if (toolName == "generate_chart") {
+        QJsonParseError err;
+        QJsonDocument doc = QJsonDocument::fromJson(arguments.toUtf8(), &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            return "Error: invalid chart arguments.";
+        }
+        QJsonObject obj = doc.object();
+        const QString chartType = obj.value("chart_type").toString("bar");
+        const QString title = obj.value("title").toString("Chart");
+        const QJsonArray labels = obj.value("labels").toArray();
+        const QJsonArray data = obj.value("data").toArray();
+        const QString datasetLabel = obj.value("dataset_label").toString("Dataset");
+        const QString colorScheme = obj.value("color_scheme").toString("neon");
+
+        if (labels.isEmpty() || data.isEmpty()) {
+            return "Error: labels and data are required.";
+        }
+
+        // Save chart data to file
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const QString chartDir = d.absoluteFilePath("data/charts");
+        QDir().mkpath(chartDir);
+        const QString chartId = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        const QString chartFile = chartDir + "/chart_" + chartId + ".json";
+
+        QJsonObject chartData;
+        chartData["id"] = chartId;
+        chartData["type"] = chartType;
+        chartData["title"] = title;
+        chartData["labels"] = labels;
+        chartData["data"] = data;
+        chartData["dataset_label"] = datasetLabel;
+        chartData["color_scheme"] = colorScheme;
+        chartData["created_at"] = QDateTime::currentDateTime().toString(Qt::ISODate);
+
+        QFile f(chartFile);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(QJsonDocument(chartData).toJson(QJsonDocument::Indented));
+            f.close();
+        }
+
+        // Generate HTML chart file
+        const QString htmlFile = chartDir + "/chart_" + chartId + ".html";
+        QFile html(htmlFile);
+        if (html.open(QIODevice::WriteOnly)) {
+            QTextStream out(&html);
+
+            // Color schemes
+            QJsonArray colors;
+            if (colorScheme == "ocean") {
+                colors = QJsonArray{"#0ea5e9", "#38bdf8", "#7dd3fc", "#0284c7", "#0369a1"};
+            } else if (colorScheme == "sunset") {
+                colors = QJsonArray{"#f97316", "#fb923c", "#fdba74", "#ea580c", "#c2410c"};
+            } else if (colorScheme == "forest") {
+                colors = QJsonArray{"#22c55e", "#4ade80", "#86efac", "#16a34a", "#15803d"};
+            } else if (colorScheme == "mono") {
+                colors = QJsonArray{"#6b7280", "#9ca3af", "#d1d5db", "#4b5563", "#374151"};
+            } else {
+                colors = QJsonArray{"#00e5ff", "#a78bfa", "#34d399", "#f472b6", "#fbbf24", "#60a5fa"};
+            }
+
+            out << "<!DOCTYPE html>\n<html>\n<head>\n";
+            out << "<meta charset=\"utf-8\">\n";
+            out << "<title>" << title << "</title>\n";
+            out << "<script src=\"https://cdn.jsdelivr.net/npm/chart.js\"></script>\n";
+            out << "<style>\n";
+            out << "body { background: #06090f; color: #e8f0f8; font-family: 'Segoe UI', sans-serif; margin: 0; padding: 20px; }\n";
+            out << "h1 { font-size: 18px; margin-bottom: 20px; color: #00e5ff; }\n";
+            out << ".chart-container { position: relative; height: 400px; width: 100%; max-width: 800px; }\n";
+            out << "</style>\n</head>\n<body>\n";
+            out << "<h1>" << title << "</h1>\n";
+            out << "<div class=\"chart-container\"><canvas id=\"chart\"></canvas></div>\n";
+            out << "<script>\n";
+            out << "const ctx = document.getElementById('chart').getContext('2d');\n";
+            out << "new Chart(ctx, {\n";
+            out << "  type: '" << chartType << "',\n";
+            out << "  data: {\n";
+            out << "    labels: [";
+            for (int i = 0; i < labels.size(); ++i) {
+                if (i > 0) out << ",";
+                out << "'" << labels[i].toString().replace("'", "\\'") << "'";
+            }
+            out << "],\n";
+            out << "    datasets: [{\n";
+            out << "      label: '" << datasetLabel << "',\n";
+            out << "      data: [";
+            for (int i = 0; i < data.size(); ++i) {
+                if (i > 0) out << ",";
+                out << data[i].toDouble();
+            }
+            out << "],\n";
+            out << "      backgroundColor: [";
+            for (int i = 0; i < data.size(); ++i) {
+                if (i > 0) out << ",";
+                out << "'" << colors[i % colors.size()].toString() << "'";
+            }
+            out << "],\n";
+            out << "      borderColor: '" << colors[0].toString() << "',\n";
+            out << "      borderWidth: 2,\n";
+            out << "      fill: " << (chartType == "line" ? "true" : "false") << "\n";
+            out << "    }]\n";
+            out << "  },\n";
+            out << "  options: {\n";
+            out << "    responsive: true,\n";
+            out << "    maintainAspectRatio: false,\n";
+            out << "    plugins: { legend: { labels: { color: '#e8f0f8' } } },\n";
+            out << "    scales: { x: { ticks: { color: '#8aa0b4' }, grid: { color: '#1e2a3a' } }, y: { ticks: { color: '#8aa0b4' }, grid: { color: '#1e2a3a' } } }\n";
+            out << "  }\n";
+            out << "});\n";
+            out << "</script>\n</body>\n</html>\n";
+            html.close();
+        }
+
+        // Display in chat view
+        chatView_->append(QString("<span style='color: #ff6b9d; font-weight: bold;'>[Chart: %1]</span>").arg(title));
+        chatView_->append(QString("<span style='color: #00ffff;'>Chart saved to: %1</span>").arg(htmlFile));
+        chatView_->append(QString("<span style='color: #8aa0b4;'>Type: %1 | Data points: %2</span>").arg(chartType).arg(data.size()));
+
+        // Display inline chart in chat view (ChatGPT-style)
+        QString inlineChartHtml = "<div style='background-color: #0c131c; border: 1px solid #1e2a3a; border-radius: 12px; padding: 12px; margin: 8px 0;'>";
+        inlineChartHtml += QString("<div style='color: #00e5ff; font-weight: 700; font-size: 13px; margin-bottom: 8px;'>%1</div>").arg(title);
+
+        if (chartType == "bar" || chartType == "line") {
+            // Render as HTML bar chart
+            double maxVal = 0;
+            for (int i = 0; i < data.size(); ++i) {
+                maxVal = qMax(maxVal, data[i].toDouble());
+            }
+            if (maxVal == 0) maxVal = 1;
+
+            const QStringList colors = {"#00e5ff", "#a78bfa", "#34d399", "#f472b6", "#fbbf24", "#60a5fa"};
+            for (int i = 0; i < labels.size() && i < data.size(); ++i) {
+                const double val = data[i].toDouble();
+                const int pct = (int)((val / maxVal) * 100);
+                const QString color = colors[i % colors.size()];
+                inlineChartHtml += QString(
+                    "<div style='display: flex; align-items: center; margin: 4px 0;'>"
+                    "<span style='color: #8aa0b4; font-size: 11px; width: 80px; text-align: right; margin-right: 8px;'>%1</span>"
+                    "<div style='flex: 1; background-color: #151d2b; border-radius: 4px; height: 16px; overflow: hidden;'>"
+                    "<div style='width: %2%; background-color: %3; height: 100%; border-radius: 4px;'></div>"
+                    "</div>"
+                    "<span style='color: #e8f0f8; font-size: 11px; margin-left: 8px; min-width: 40px;'>%4</span>"
+                    "</div>")
+                    .arg(labels[i].toString().left(12))
+                    .arg(pct)
+                    .arg(color)
+                    .arg(val);
+            }
+        } else if (chartType == "pie" || chartType == "doughnut") {
+            // Render as text-based pie chart
+            double total = 0;
+            for (int i = 0; i < data.size(); ++i) total += data[i].toDouble();
+            if (total == 0) total = 1;
+
+            const QStringList colors = {"#00e5ff", "#a78bfa", "#34d399", "#f472b6", "#fbbf24", "#60a5fa"};
+            for (int i = 0; i < labels.size() && i < data.size(); ++i) {
+                const double val = data[i].toDouble();
+                const double pct = (val / total) * 100;
+                const QString color = colors[i % colors.size()];
+                inlineChartHtml += QString(
+                    "<div style='display: flex; align-items: center; margin: 2px 0;'>"
+                    "<div style='width: 10px; height: 10px; background-color: %1; border-radius: 2px; margin-right: 8px;'></div>"
+                    "<span style='color: #8aa0b4; font-size: 11px; flex: 1;'>%2</span>"
+                    "<span style='color: #e8f0f8; font-size: 11px;'>%3 (%4%)</span>"
+                    "</div>")
+                    .arg(color)
+                    .arg(labels[i].toString())
+                    .arg(val)
+                    .arg(QString::number(pct, 'f', 1));
+            }
+        } else {
+            // For other types, show data as a simple list
+            for (int i = 0; i < labels.size() && i < data.size(); ++i) {
+                inlineChartHtml += QString(
+                    "<div style='color: #8aa0b4; font-size: 11px; margin: 2px 0;'>%1: %2</div>")
+                    .arg(labels[i].toString())
+                    .arg(data[i].toDouble());
+            }
+        }
+
+        inlineChartHtml += "</div>";
+        chatView_->append(inlineChartHtml);
+
+        if (chartsPanel_ != nullptr) {
+            chartsPanel_->refreshCharts();
+        }
+
+        return QString("Chart generated: %1 (%2 data points). Saved to %3").arg(title).arg(data.size()).arg(htmlFile);
+    }
+
+    return QString("Unknown tool: %1").arg(toolName);
+}
+
+QString MainWindow::takeScreenshotAndAnalyze(const QString& question) const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString shotPath = d.absoluteFilePath("data/processed/screenshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png");
+    QDir().mkpath(d.absoluteFilePath("data/processed"));
+
+    auto tryScreenshot = [&](const QString& tool, const QStringList& args) -> bool {
+        return QProcess::startDetached(tool, args);
+    };
+
+    const bool ok = tryScreenshot("gnome-screenshot", {"-f", shotPath}) ||
+                   tryScreenshot("grim", {shotPath}) ||
+                   tryScreenshot("scrot", {shotPath});
+    if (!ok) {
+        return "Failed to take screenshot.";
+    }
+
+    QThread::msleep(500);
+
+    if (!QFile::exists(shotPath)) {
+        return "Screenshot file not created.";
+    }
+
+    const auto visionModel = ollama_model_.trimmed().isEmpty() ? QString("llava") : ollama_model_.trimmed();
+    const QString baseUrl = ollama_base_url_.trimmed().isEmpty() ? QString("http://localhost:11434") : ollama_base_url_.trimmed();
+    const QString endpoint = baseUrl.endsWith('/') ? baseUrl + "api/generate" : baseUrl + "/api/generate";
+
+    QJsonObject payload;
+    payload.insert("model", visionModel);
+    payload.insert("prompt", question.isEmpty() ? "Describe what you see in this screenshot." : question);
+    payload.insert("images", QJsonArray{shotPath});
+    payload.insert("stream", false);
+    payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
+
+    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+
+    QProcess proc;
+    proc.start("curl", {
+        "--silent", "--show-error", "--fail", "--max-time", "60",
+        "-H", "Content-Type: application/json",
+        "--data-binary", "@-",
+        endpoint
+    });
+    if (!proc.waitForStarted(2000)) {
+        return "Failed to start vision analysis.";
+    }
+    proc.write(body);
+    proc.closeWriteChannel();
+    if (!proc.waitForFinished(65000)) {
+        proc.kill();
+        return "Vision analysis timed out.";
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return "Vision analysis failed.";
+    }
+
+    const auto raw = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const auto doc = QJsonDocument::fromJson(raw.toUtf8());
+    if (!doc.isObject()) {
+        return "Vision response parse failed.";
+    }
+    const auto obj = doc.object();
+    const auto response = obj.value("response").toString().trimmed();
+    return response.isEmpty() ? "Vision model returned empty response." : response;
+}
+
+QString MainWindow::profilePath() const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    return d.absoluteFilePath("data/processed/profile.json");
+}
+
+QString MainWindow::evaluateCurrentVoiceIdentity() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString rootDir = d.absolutePath();
+    const QString lastVoicePath = rootDir + "/data/processed/last_voice.wav";
+    voice_owner_profile_path_ = rootDir + "/data/processed/voice_owner_profile.npz";
+    voice_trusted_profile_path_ = rootDir + "/data/processed/voice_trusted_profile.npz";
+
+    last_voice_score_ = 1.0;
+    last_voice_label_ = "unknown";
+    last_voice_role_ = "unknown";
+    last_voice_is_owner_ = false;
+
+    auto runCheck = [&](const QString& profilePath) -> QPair<bool, QString> {
+        if (!QFileInfo::exists(profilePath)) {
+            return {false, QString()};
+        }
+        if (!QFileInfo::exists(lastVoicePath)) {
+            return {false, QString()};
+        }
+
+        QProcess proc;
+        proc.setWorkingDirectory(rootDir);
+        proc.start(resolvePythonBin(), {"runtime/voice_profile.py", "--profile", profilePath, "--wav", lastVoicePath, "--check"});
+        if (!proc.waitForFinished(15000)) {
+            proc.kill();
+            return {false, QString()};
+        }
+
+        const auto output = QString::fromUtf8(proc.readAllStandardOutput() + proc.readAllStandardError()).trimmed();
+        if (output.isEmpty()) {
+            return {false, QString()};
+        }
+
+        const auto lines = output.split('\n', Qt::SkipEmptyParts);
+        for (const auto& line : lines) {
+            if (!line.contains("label=")) {
+                continue;
+            }
+            const auto label = line.section("label=", 1).section(' ', 0, 0).trimmed().toLower();
+            if (!label.isEmpty()) {
+                const auto scorePart = line.section("score=", 1).section(' ', 0, 0).trimmed();
+                bool ok = false;
+                const double score = scorePart.toDouble(&ok);
+                if (ok) {
+                    return {true, label + QString("|") + QString::number(score, 'f', 5)};
+                }
+                return {true, label};
+            }
+        }
+        return {false, QString()};
+    };
+
+    const auto ownerResult = runCheck(voice_owner_profile_path_);
+    if (ownerResult.first && ownerResult.second.startsWith("owner")) {
+        last_voice_label_ = "owner";
+        last_voice_role_ = "owner";
+        last_voice_is_owner_ = true;
+        const auto scorePart = ownerResult.second.section('|', 1);
+        if (!scorePart.isEmpty()) {
+            last_voice_score_ = scorePart.toDouble();
+        }
+        return last_voice_role_;
+    }
+
+    if (voice_owner_mode_enabled_) {
+        const auto trustedResult = runCheck(voice_trusted_profile_path_);
+        if (trustedResult.first && trustedResult.second.startsWith("owner")) {
+            last_voice_label_ = "trusted";
+            last_voice_role_ = "trusted";
+            last_voice_is_owner_ = false;
+            const auto scorePart = trustedResult.second.section('|', 1);
+            if (!scorePart.isEmpty()) {
+                last_voice_score_ = scorePart.toDouble();
+            }
+            return last_voice_role_;
+        }
+    }
+
+    return last_voice_role_;
+}
+
+QString MainWindow::enrollOwnerVoiceProfile() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir); d.cdUp();
+    const QString rootDir = d.absolutePath();
+    const QString scriptPath = rootDir + "/voice_recognize.sh";
+    const QString profilePath = rootDir + "/data/processed/voice_owner_profile.npz";
+
+    QProcess capture;
+    capture.setWorkingDirectory(rootDir);
+    capture.start(scriptPath, {});
+    if (!capture.waitForFinished(120000)) {
+        capture.kill();
+        return "Owner enrollment timed out while capturing your voice.";
+    }
+    if (capture.exitStatus() != QProcess::NormalExit || capture.exitCode() != 0) {
+        return "Owner enrollment failed: no usable voice sample was captured.";
+    }
+
+    const QString lastVoicePath = rootDir + "/data/processed/last_voice.wav";
+    if (!QFileInfo::exists(lastVoicePath)) {
+        return "Owner enrollment needs a captured voice sample before it can be saved.";
+    }
+
+    QProcess enroll;
+    enroll.setWorkingDirectory(rootDir);
+    enroll.start(resolvePythonBin(), {"runtime/voice_profile.py", "--profile", profilePath, "--wav", lastVoicePath, "--enroll"});
+    if (!enroll.waitForFinished(20000)) {
+        enroll.kill();
+        return "Owner enrollment could not complete.";
+    }
+
+    const auto output = QString::fromUtf8(enroll.readAllStandardOutput() + enroll.readAllStandardError()).trimmed();
+    if (enroll.exitStatus() != QProcess::NormalExit || enroll.exitCode() != 0) {
+        return output.isEmpty() ? "Owner enrollment failed." : output.left(220);
+    }
+
+    last_voice_role_ = "owner";
+    last_voice_label_ = "owner";
+    last_voice_is_owner_ = true;
+    last_voice_score_ = 0.0;
+    requestVoiceRoleBadgeRefresh();
+    return output.isEmpty() ? "Owner voice profile saved." : output.left(220);
+}
+
+QString MainWindow::enrollTrustedVoiceProfile() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir); d.cdUp();
+    const QString rootDir = d.absolutePath();
+    const QString scriptPath = rootDir + "/voice_recognize.sh";
+    const QString profilePath = rootDir + "/data/processed/voice_trusted_profile.npz";
+
+    QProcess capture;
+    capture.setWorkingDirectory(rootDir);
+    capture.start(scriptPath, {});
+    if (!capture.waitForFinished(120000)) {
+        capture.kill();
+        return "Trusted voice enrollment timed out while capturing your voice.";
+    }
+    if (capture.exitStatus() != QProcess::NormalExit || capture.exitCode() != 0) {
+        return "Trusted enrollment failed: no usable voice sample was captured.";
+    }
+
+    const QString lastVoicePath = rootDir + "/data/processed/last_voice.wav";
+    if (!QFileInfo::exists(lastVoicePath)) {
+        return "Trusted enrollment needs a captured voice sample before it can be saved.";
+    }
+
+    QProcess enroll;
+    enroll.setWorkingDirectory(rootDir);
+    enroll.start(resolvePythonBin(), {"runtime/voice_profile.py", "--profile", profilePath, "--wav", lastVoicePath, "--enroll"});
+    if (!enroll.waitForFinished(20000)) {
+        enroll.kill();
+        return "Trusted enrollment could not complete.";
+    }
+
+    const auto output = QString::fromUtf8(enroll.readAllStandardOutput() + enroll.readAllStandardError()).trimmed();
+    if (enroll.exitStatus() != QProcess::NormalExit || enroll.exitCode() != 0) {
+        return output.isEmpty() ? "Trusted voice enrollment failed." : output.left(220);
+    }
+
+    last_voice_role_ = "trusted";
+    last_voice_label_ = "trusted";
+    last_voice_is_owner_ = false;
+    last_voice_score_ = 0.0;
+    requestVoiceRoleBadgeRefresh();
+    return output.isEmpty() ? "Trusted voice profile saved." : output.left(220);
+}
+
+void MainWindow::requestVoiceRoleBadgeRefresh() {
+    evaluateCurrentVoiceIdentity();
+    updateVoiceRoleBadge();
+}
+
+QJsonObject MainWindow::loadProfile() const {
+    QFile f(profilePath());
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const auto doc = QJsonDocument::fromJson(f.readAll());
+        if (doc.isObject()) {
+            return doc.object();
+        }
+    }
+
+    // First run: seed with facts we can actually detect on this machine,
+    // rather than inventing anything.
+    QJsonObject profile;
+    QJsonArray skills;
+    QJsonArray projects;
+
+    QFile osRelease("/etc/os-release");
+    if (osRelease.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const auto content = QString::fromUtf8(osRelease.readAll());
+        if (content.contains("Kali", Qt::CaseInsensitive)) {
+            skills.push_back("Uses Kali Linux");
+        }
+    }
+    skills.push_back("Builds software in C++ (Qt6)");
+
+    QProcess codeProbe;
+    codeProbe.start("bash", {"-lc", "command -v code >/dev/null 2>&1"});
+    if (codeProbe.waitForFinished(2000) && codeProbe.exitCode() == 0) {
+        skills.push_back("Uses VS Code");
+    }
+
+    projects.push_back("Codebeat — C++/Qt neural assistant (this project)");
+
+    profile["skills"] = skills;
+    profile["projects"] = projects;
+    profile["creator_name"] = "Mr Mufutumari";
+    profile["creator_aliases"] = QJsonArray{"Mr Mufutumari", "Mr Lessy", "Mufutumari", "Lessy"};
+    profile["owner_name"] = "Mr Mufutumari";
+    profile["preferred_honorific"] = "Sir";
+    profile["user_aliases"] = QJsonArray{"Sir", "Mr Mufutumari", "Mr Lessy"};
+    profile["goals"] = QJsonArray{};
+    profile["preferences"] = QJsonArray{};
+    profile["activity"] = QJsonArray{};
+    saveProfile(profile);
+    return profile;
+}
+
+void MainWindow::saveProfile(const QJsonObject& profile) const {
+    const QString path = profilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        f.write(QJsonDocument(profile).toJson());
+    }
+}
+
+QString MainWindow::profileSummary() const {
+    const auto profile = loadProfile();
+    QStringList lines;
+    lines << "I remember:";
+
+    const auto ownerName = profile.value("owner_name").toString().trimmed();
+    const auto creatorName = profile.value("creator_name").toString().trimmed();
+    const auto honorific = profile.value("preferred_honorific").toString().trimmed();
+    if (!ownerName.isEmpty()) {
+        lines << ("  • You are " + ownerName + (honorific.isEmpty() ? QString() : (" (" + honorific + ")")));
+    }
+    if (!creatorName.isEmpty()) {
+        lines << ("  • I was created by " + creatorName);
+    }
+
+    auto appendSection = [&](const QString& key) {
+        const auto arr = profile.value(key).toArray();
+        for (const auto& v : arr) {
+            lines << ("  • " + v.toString());
+        }
+    };
+    appendSection("skills");
+    appendSection("projects");
+    appendSection("goals");
+    appendSection("preferences");
+
+    if (lines.size() == 1) {
+        return "I don't know much about you yet — try: remember project <name>, remember goal <text>, "
+               "remember preference <text>.";
+    }
+    return lines.join("\n");
+}
+
+QString MainWindow::rememberProfileFact(const QString& category, const QString& fact) const {
+    static const QMap<QString, QString> categoryKeys = {
+        {"project", "projects"}, {"goal", "goals"}, {"preference", "preferences"}, {"skill", "skills"},
+        {"user", "user_aliases"}, {"owner", "user_aliases"}, {"name", "owner_name"},
+    };
+    if (!categoryKeys.contains(category)) {
+        return "Unknown category. Try: remember project|goal|preference|skill|user|name: <text>";
+    }
+    if (fact.trimmed().isEmpty()) {
+        return "Nothing to remember — the fact was empty.";
+    }
+
+    auto profile = loadProfile();
+    const auto key = categoryKeys.value(category);
+    if (key == "owner_name" || key == "user_aliases") {
+        if (key == "owner_name") {
+            profile["owner_name"] = fact.trimmed();
+            profile["preferred_honorific"] = profile.value("preferred_honorific").toString().trimmed().isEmpty() ? "Sir" : profile.value("preferred_honorific").toString().trimmed();
+        } else {
+            auto arr = profile.value(key).toArray();
+            QString clean = fact.trimmed();
+            if (!arr.contains(clean)) {
+                arr.push_back(clean);
+            }
+            profile[key] = arr;
+        }
+    } else {
+        auto arr = profile.value(key).toArray();
+        arr.push_back(fact.trimmed());
+        profile[key] = arr;
+    }
+    saveProfile(profile);
+    logActivity(QString("Noted a %1: %2").arg(category, fact.trimmed()));
+    return "Got it — I'll remember that " + category + ".";
+}
+
+QString MainWindow::logActivity(const QString& text) const {
+    auto profile = loadProfile();
+    auto activity = profile.value("activity").toArray();
+
+    QJsonObject entry;
+    entry["date"] = QDate::currentDate().toString(Qt::ISODate);
+    entry["time"] = QTime::currentTime().toString("HH:mm");
+    entry["text"] = text;
+    activity.push_back(entry);
+    while (activity.size() > 200) {
+        activity.removeAt(0);
+    }
+    profile["activity"] = activity;
+    saveProfile(profile);
+    return "Logged.";
+}
+
+QString MainWindow::whatWasIWorkingOn(const QString& when) const {
+    QDate target = QDate::currentDate();
+    if (when == "yesterday") {
+        target = target.addDays(-1);
+    }
+    const QString targetIso = target.toString(Qt::ISODate);
+
+    const auto profile = loadProfile();
+    const auto activity = profile.value("activity").toArray();
+    QStringList matches;
+    for (const auto& v : activity) {
+        const auto obj = v.toObject();
+        if (obj.value("date").toString() == targetIso) {
+            matches << ("  " + obj.value("time").toString() + " — " + obj.value("text").toString());
+        }
+    }
+    if (matches.isEmpty()) {
+        return "I don't have any logged activity for " + when + " yet.";
+    }
+    return "On " + targetIso + ", here's what I have logged:\n" + matches.join("\n");
+}
+
+QString MainWindow::resolvePythonBin() const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString rootDir = d.absolutePath();
+
+    const QString venvLocal = rootDir + "/.venv/bin/python";
+    const QString venvParent = rootDir + "/../.venv/bin/python";
+    if (QFileInfo::exists(venvLocal) && QFileInfo(venvLocal).isExecutable()) {
+        return venvLocal;
+    }
+    if (QFileInfo::exists(venvParent) && QFileInfo(venvParent).isExecutable()) {
+        return venvParent;
+    }
+    return "python3";
+}
+
+QString MainWindow::runVisionDetect(const QString& imagePath) const {
+    if (!QFile::exists(imagePath)) {
+        return "Image not found: " + imagePath;
+    }
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString scriptPath = d.absoluteFilePath("runtime/vision_analyze.py");
+
+    QProcess proc;
+    proc.start(resolvePythonBin(), {scriptPath, "--detect", imagePath});
+    if (!proc.waitForFinished(15000)) {
+        proc.kill();
+        return "Object detection timed out.";
+    }
+    const auto raw = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const auto doc = QJsonDocument::fromJson(raw.toUtf8());
+    if (!doc.isObject()) {
+        const auto err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        return "Object detection failed to run" + (err.isEmpty() ? QString(".") : (": " + err));
+    }
+    const auto obj = doc.object();
+    if (obj.contains("error")) {
+        return "Object detection error: " + obj.value("error").toString();
+    }
+
+    const auto detections = obj.value("detections").toObject();
+    if (detections.isEmpty()) {
+        return "I didn't recognize any faces, people, or eyes in that image (local detector only — no general object recognition yet).";
+    }
+
+    QStringList parts;
+    for (auto it = detections.constBegin(); it != detections.constEnd(); ++it) {
+        parts.push_back(QString("%1 %2").arg(it.value().toArray().size()).arg(it.key()));
+    }
+    return "Detected: " + parts.join(", ") + ".";
+}
+
+QString MainWindow::runOcr(const QString& imagePath) const {
+    if (!QFile::exists(imagePath)) {
+        return "Image not found: " + imagePath;
+    }
+    {
+        QProcess probe;
+        probe.start("bash", {"-lc", "command -v tesseract >/dev/null 2>&1"});
+        const bool tesseractAvailable =
+            probe.waitForFinished(3000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0;
+        if (!tesseractAvailable) {
+            return "OCR needs the `tesseract` binary. Install it with: sudo apt-get install tesseract-ocr";
+        }
+    }
+
+    QProcess proc;
+    // "stdout" as the output base tells tesseract to print the result instead of writing a file.
+    proc.start("tesseract", {imagePath, "stdout"});
+    if (!proc.waitForFinished(30000)) {
+        proc.kill();
+        return "OCR timed out.";
+    }
+    const auto text = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    if (text.isEmpty()) {
+        const auto err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+        return err.isEmpty() ? "No text found in that image." : ("OCR failed: " + err);
+    }
+    return text;
+}
+
+QString MainWindow::ocrScreen() const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString shotPath =
+        d.absoluteFilePath("data/processed/screenshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png");
+    QDir().mkpath(d.absoluteFilePath("data/processed"));
+
+    auto tryScreenshot = [&](const QString& tool, const QStringList& args) -> bool {
+        return QProcess::startDetached(tool, args);
+    };
+    const bool ok = tryScreenshot("gnome-screenshot", {"-f", shotPath}) ||
+                    tryScreenshot("grim", {shotPath}) || tryScreenshot("scrot", {shotPath});
+    if (!ok) {
+        return "Failed to take screenshot.";
+    }
+    QThread::msleep(500);
+    if (!QFile::exists(shotPath)) {
+        return "Screenshot file not created.";
+    }
+    return runOcr(shotPath);
+}
+
+QString MainWindow::searchDocuments(const QString& query) const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const auto docsDir = d.absoluteFilePath("data/raw/knowledge");
+
+    QDir dir(docsDir);
+    if (!dir.exists()) {
+        return "No documents directory found.";
+    }
+
+    const auto files = dir.entryList(QStringList{"*.txt", "*.md", "*.json"}, QDir::Files);
+    if (files.isEmpty()) {
+        return "No documents found in knowledge base.";
+    }
+
+    QString bestMatch;
+    int bestScore = 0;
+    const auto queryKeywords = splitKeywords(query);
+
+    for (const auto& file : files) {
+        QFile f(dir.absoluteFilePath(file));
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            continue;
+        }
+        QTextStream in(&f);
+        QString content;
+        while (!in.atEnd()) {
+            content += in.readLine() + " ";
+        }
+        f.close();
+
+        const auto docKeywords = splitKeywords(content);
+        int score = 0;
+        for (const auto& qk : queryKeywords) {
+            for (const auto& dk : docKeywords) {
+                if (qk == dk) {
+                    ++score;
+                }
+            }
+        }
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestMatch = content.trimmed();
+        }
+    }
+
+    if (bestScore == 0 || bestMatch.isEmpty()) {
+        return "No relevant documents found for: " + query;
+    }
+
+    if (bestMatch.size() > 2000) {
+        bestMatch = bestMatch.left(2000) + "...";
+    }
+    return "From documents: " + bestMatch;
 }
 
 QString MainWindow::currentTtsStyleSummary() const {
@@ -325,7 +1315,11 @@ QString MainWindow::tryHandlePluginCommand(const QString& text, bool& handled) {
                 pending_confirmation_cmd_.clear();
             }
 
-            const bool ok = QProcess::startDetached("bash", {"-lc", value});
+            if (containsShellMetacharacters(value)) {
+                return "Plugin command blocked: shell metacharacters are not allowed.";
+            }
+
+            const bool ok = QProcess::startDetached("/bin/sh", {"-c", value});
             return ok ? ("Running plugin command: " + value) : "Plugin run action failed to start.";
         }
 
@@ -462,7 +1456,7 @@ QString MainWindow::inferIntentCommand(const QString& text) const {
         return {};
     }
 
-    normalized.replace(QRegularExpression(R"([\p{Punct}]+)"), " ");
+    normalized.replace(QRegularExpression(R"([\p{P}\s]+)"), " ");
     normalized.replace(QRegularExpression(R"(\s+)"), " ");
     normalized = normalized.trimmed();
 
@@ -818,6 +1812,46 @@ QString MainWindow::voiceDiagnostics() const {
     return report;
 }
 
+void MainWindow::updateVoiceRoleBadge() {
+    if (voiceModeBadge_ == nullptr) {
+        return;
+    }
+
+    QString roleLabel = voice_owner_mode_enabled_ ? last_voice_role_.toUpper() : "IDENTITY OFF";
+    QString roleColor = "#9bb0bf";
+    QString roleBg = "#10161f";
+    QString roleBorder = "#294456";
+
+    if (last_voice_role_ == "owner") {
+        roleColor = "#9effc9";
+        roleBg = "#10251b";
+        roleBorder = "#1d8d5e";
+    } else if (last_voice_role_ == "trusted") {
+        roleColor = "#ffd36e";
+        roleBg = "#272012";
+        roleBorder = "#8f6a18";
+    } else if (!voice_owner_mode_enabled_) {
+        roleColor = "#d2d9df";
+        roleBg = "#131c22";
+        roleBorder = "#384d5b";
+    }
+
+    const QString text = QString("%1 • %2").arg(voiceModeBadge_->text().split("•").value(0).trimmed(), roleLabel);
+    voiceModeBadge_->setText(text);
+    voiceModeBadge_->setStyleSheet(
+        "QLabel {"
+        "  background-color: " + roleBg + ";"
+        "  color: " + roleColor + ";"
+        "  border: 1px solid " + roleBorder + ";"
+        "  border-radius: 7px;"
+        "  padding: 6px 10px;"
+        "  font-family: 'Monospace';"
+        "  font-size: 10px;"
+        "  font-weight: 700;"
+        "}"
+    );
+}
+
 void MainWindow::updateVoiceModeBadge() {
     if (voiceModeBadge_ == nullptr) {
         return;
@@ -850,7 +1884,12 @@ void MainWindow::updateVoiceModeBadge() {
         background = "#10161f";
     }
 
-    voiceModeBadge_->setText(text);
+    const QString roleText = voice_owner_mode_enabled_
+        ? (last_voice_role_.isEmpty() ? "UNKNOWN" : last_voice_role_.toUpper())
+        : "IDENTITY OFF";
+
+    const QString combinedText = QString("%1 • %2").arg(text, roleText);
+    voiceModeBadge_->setText(combinedText);
     voiceModeBadge_->setStyleSheet(
         "QLabel {"
         "  background-color: " + background + ";"
@@ -863,6 +1902,8 @@ void MainWindow::updateVoiceModeBadge() {
         "  font-weight: 700;"
         "}"
     );
+
+    updateAiHomeSurface();
 }
 
 void MainWindow::speakText(const QString& text) {
@@ -955,7 +1996,7 @@ void MainWindow::speakText(const QString& text) {
                      });
 
     const QString ttsScript =
-        "text_block=\"$1\"; "
+        "text_block=$(cat \"$1\"); "
         "rate=\"$2\"; "
         "voice=\"$3\"; "
         "engine=\"$4\"; "
@@ -963,6 +2004,7 @@ void MainWindow::speakText(const QString& text) {
         "piper_model=\"$6\"; "
         "piper_speaker=\"$7\"; "
         "pause_ms=\"$8\"; "
+        "tts_file=\"$9\"; "
         ""
         "has() { command -v \"$1\" >/dev/null 2>&1; }; "
         ""
@@ -1032,20 +2074,30 @@ void MainWindow::speakText(const QString& text) {
         "  if [[ $first -eq 0 && \"$pause_ms\" -gt 0 ]]; then sleep $(awk \"BEGIN { printf \"%.3f\", $pause_ms/1000 }\"); fi; "
         "  first=0; "
         "done <<< \"$text_block\"; "
+        "rm -f \"$tts_file\" "
         "exit $all_ok";
+
+    QTemporaryFile ttsFile(QDir::tempPath() + "/codebeat_tts_XXXXXX.txt");
+    ttsFile.setAutoRemove(false);
+    if (ttsFile.open()) {
+        QTextStream out(&ttsFile);
+        out << chunks.join("\n");
+        ttsFile.close();
+        QFile::setPermissions(ttsFile.fileName(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+    }
 
     speechProc->start("bash", {
         "-lc",
         ttsScript,
-        "_",
-        chunks.join("\n"),
+        ttsFile.fileName(),
         QString::number(std::clamp(tts_rate_, 80, 260)),
         tts_voice_,
         tts_engine_,
         QString::number(std::clamp(tts_pitch_, 0, 99)),
         tts_piper_model_path_,
         QString::number(tts_piper_speaker_),
-        QString::number(std::clamp(tts_pause_ms_, 0, 400))
+        QString::number(std::clamp(tts_pause_ms_, 0, 400)),
+        ttsFile.fileName()
     });
     if (!speechProc->waitForStarted(800)) {
         if (speechProc == activeSpeechProcess_) {
@@ -1112,8 +2164,155 @@ void MainWindow::refreshUiNow() {
     if (chatView_ != nullptr) {
         chatView_->viewport()->update();
     }
+    updateAiHomeSurface();
     this->update();
     QCoreApplication::processEvents();
+}
+
+void MainWindow::applyChatSearch(const QString& query) {
+    if (chatView_ == nullptr) {
+        return;
+    }
+    if (query.trimmed().isEmpty()) {
+        auto cursor = chatView_->textCursor();
+        cursor.movePosition(QTextCursor::End);
+        chatView_->setTextCursor(cursor);
+        return;
+    }
+
+    const bool found = chatView_->find(query);
+    if (!found) {
+        auto cursor = chatView_->textCursor();
+        cursor.movePosition(QTextCursor::Start);
+        chatView_->setTextCursor(cursor);
+        chatView_->find(query);
+    }
+}
+
+void MainWindow::updateAiHomeSurface() {
+    using namespace codebeat::dashboard::theme;
+
+    if (aiHomeStateLabel_ == nullptr || aiOrbFrame_ == nullptr) {
+        return;
+    }
+
+    QString stateText = "READY";
+    QString stateColor = kAccentCyan;
+    QString border = kAccentCyan;
+    QString bg = "rgba(8,22,40,200)";
+
+    if (voiceCaptureInProgress_) {
+        stateText = "LISTENING";
+        stateColor = kAccentGreen;
+        border = kAccentGreen;
+        bg = "rgba(10,32,20,200)";
+    } else if (voice_speaking_in_progress_) {
+        stateText = "SPEAKING";
+        stateColor = kAccentBlue;
+        border = kAccentBlue;
+        bg = "rgba(8,18,36,200)";
+    } else if (standby_listening_enabled_) {
+        stateText = "STANDBY";
+        stateColor = kAccentOrange;
+        border = kAccentOrange;
+        bg = "rgba(30,22,8,200)";
+    } else if (ollama_watcher_.isRunning() || streaming_in_progress_) {
+        stateText = "THINKING";
+        stateColor = kAccentPurple;
+        border = kAccentPurple;
+        bg = "rgba(18,10,36,200)";
+    }
+
+    aiHomeStateLabel_->setText(stateText);
+    aiHomeStateLabel_->setStyleSheet(QString("QLabel { color: %1; font-family: 'Monospace'; font-size: 10px; font-weight: 700; background: transparent; border: none; }")
+                                     .arg(stateColor));
+
+    const int base = 108;
+    int pulse = base;
+    if (voiceCaptureInProgress_ || voice_speaking_in_progress_ || standby_listening_enabled_ || ollama_watcher_.isRunning()) {
+        const qreal phase = static_cast<qreal>(aiOrbPulseTick_ % 40) / 40.0;
+        pulse = base + static_cast<int>(6.0 * std::sin(phase * 6.28318));
+    }
+    aiOrbFrame_->setFixedSize(pulse, pulse);
+    aiOrbFrame_->setStyleSheet(
+        QString("QFrame {"
+                "  background-color: %1;"
+                "  border: 2px solid %2;"
+                "  border-radius: %3px;"
+                "}")
+            .arg(bg, border)
+            .arg(pulse / 2));
+
+    if (aiVoiceStatusValue_ != nullptr) {
+        QString voiceState = "Ready";
+        if (voiceCaptureInProgress_) {
+            voiceState = "Listening";
+        } else if (voice_speaking_in_progress_) {
+            voiceState = "Speaking";
+        } else if (standby_listening_enabled_) {
+            voiceState = "Standby";
+        }
+        aiVoiceStatusValue_->setText(voiceState);
+    }
+
+    if (aiModelStatusValue_ != nullptr) {
+        const auto entries = model_router_.modelEntries();
+        bool anyReady = false;
+        for (const auto& e : entries) {
+            if (e.available) {
+                anyReady = true;
+                break;
+            }
+        }
+        aiModelStatusValue_->setText(anyReady ? "Connected" : "Fallback");
+    }
+
+    if (aiSystemStatusValue_ != nullptr) {
+        if (systemStats_ != nullptr) {
+            const auto snap = systemStats_->sample();
+            aiSystemStatusValue_->setText(QString("CPU %1% · RAM %2%")
+                                              .arg(qRound(snap.cpuPercent))
+                                              .arg(qRound(snap.ramPercent)));
+        } else {
+            aiSystemStatusValue_->setText("Monitoring");
+        }
+    }
+}
+
+bool MainWindow::focusEmbeddedTerminal(const QString& command) {
+    if (terminalPanel_ == nullptr || !terminalPanel_->hasShell()) {
+        return false;
+    }
+    if (workspaceTabBar_ != nullptr) {
+        workspaceTabBar_->setCurrentIndex(terminalTabIndex_);
+    }
+    if (workspaceStack_ != nullptr) {
+        workspaceStack_->setCurrentIndex(terminalTabIndex_);
+    }
+    terminalPanel_->focusTerminal();
+    if (!command.trimmed().isEmpty()) {
+        terminalPanel_->runCommand(command);
+    }
+    // The chat composer reclaims the focus right after a reply is printed,
+    // so hand the keyboard back to the shell on the next event loop turn.
+    QTimer::singleShot(0, this, [this]() {
+        if (terminalPanel_ != nullptr) {
+            terminalPanel_->focusTerminal();
+        }
+    });
+    return true;
+}
+
+void MainWindow::focusChatInput() {
+    if (workspaceStack_ != nullptr && terminalPanel_ != nullptr &&
+        workspaceStack_->currentIndex() == terminalTabIndex_) {
+        // The Terminal page is on screen: the keyboard belongs to the shell.
+        terminalPanel_->focusTerminal();
+        return;
+    }
+    if (input_ != nullptr) {
+        input_->setFocus();
+    }
 }
 
 QString MainWindow::captureVoiceCommand() {
@@ -1123,8 +2322,7 @@ QString MainWindow::captureVoiceCommand() {
     const QString scriptPath = d.absoluteFilePath("voice_recognize.sh");
 
     QProcess proc;
-    proc.start("bash", {"-lc", "\"" + scriptPath + "\""});
-
+    proc.start(scriptPath, {});
     if (!proc.waitForFinished(300000)) {
         proc.kill();
         return "__VOICE_ERROR__Voice capture timed out";
@@ -1180,7 +2378,9 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
         } else {
             reason = "Voice recognition failed";
         }
-        chatView_->append(QString("<span style='color:#ffcc66;'>Codebeat:</span> %1").arg(reason.left(220)));
+        if (chatView_ != nullptr) {
+            chatView_->append(QString("<span style='color:#ffcc66;'>Codebeat:</span> %1").arg(reason.left(220)));
+        }
         proc->deleteLater();
         return;
     }
@@ -1189,29 +2389,43 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
     proc->deleteLater();
 
     if (heard.isEmpty()) {
-        chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> Voice recognition unavailable or no speech captured.");
+        if (chatView_ != nullptr) {
+            chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> Voice recognition unavailable or no speech captured.");
+        }
         return;
     }
 
     const auto normalized = normalizeVoiceTranscript(heard);
     if (normalized.trimmed().isEmpty()) {
-        chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> I heard audio but couldn't extract a command. Try saying: open terminal, open chrome, open vs code, status, or voice status.");
+        if (chatView_ != nullptr) {
+            chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> I heard audio but couldn't extract a command. Try saying: open terminal, open chrome, open vs code, status, or voice status.");
+        }
         return;
     }
 
-    input_->setText(normalized);
-    if (normalized != heard.trimmed()) {
-        chatView_->append(QString("<span style='color:#7fffcf;'>Codebeat:</span> Heard: %1 → %2").arg(heard, normalized));
-    } else {
-        chatView_->append(QString("<span style='color:#7fffcf;'>Codebeat:</span> Heard: %1").arg(heard));
+    if (input_ != nullptr) {
+        input_->setPlainText(normalized);
     }
-    chatView_->append(QString("<span style='color:#89c7ff;'>Codebeat transcript:</span> %1").arg(normalized));
+    if (normalized != heard.trimmed()) {
+        if (chatView_ != nullptr) {
+            chatView_->append(QString("<span style='color:#7fffcf;'>Codebeat:</span> Heard: %1 → %2").arg(heard, normalized));
+        }
+    } else {
+        if (chatView_ != nullptr) {
+            chatView_->append(QString("<span style='color:#7fffcf;'>Codebeat:</span> Heard: %1").arg(heard));
+        }
+    }
+    if (chatView_ != nullptr) {
+        chatView_->append(QString("<span style='color:#89c7ff;'>Codebeat transcript:</span> %1").arg(normalized));
+    }
 
     heard_queue_.push_back(normalized);
     while (heard_queue_.size() > 3) {
         heard_queue_.pop_front();
     }
     updateHeardQueueBadge();
+    requestVoiceRoleBadgeRefresh();
+    pushNotification("Voice: " + normalized);
 
     onSend();
 }
@@ -1268,7 +2482,154 @@ void MainWindow::startVoiceCapture() {
         }
     });
 
-    proc->start("bash", {"-lc", "\"" + scriptPath + "\""});
+    proc->start(scriptPath, {});
+}
+
+bool MainWindow::isWakePhrase(const QString& text) const {
+    const auto lowered = text.trimmed().toLower();
+    if (lowered.contains("codebeat") || lowered.contains("code beat")) {
+        return true;
+    }
+    for (const auto& alias : wake_aliases_) {
+        if (!alias.trimmed().isEmpty() && lowered.contains(alias.trimmed().toLower())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+QString MainWindow::stripWakePrefix(const QString& text) const {
+    const QString trimmed = text.trimmed();
+    QStringList aliases = wake_aliases_;
+    aliases << "hey codebeat" << "ok codebeat" << "okay codebeat" << "codebeat" << "code beat";
+
+    for (const auto& alias : aliases) {
+        const QString needle = alias.trimmed();
+        if (needle.isEmpty()) {
+            continue;
+        }
+        QRegularExpression rx("^\\s*" + QRegularExpression::escape(needle) + "\\s*[,:]?\\s*",
+                               QRegularExpression::CaseInsensitiveOption);
+        const auto m = rx.match(trimmed);
+        if (m.hasMatch() && m.capturedStart() == 0) {
+            return trimmed.mid(m.capturedLength()).trimmed();
+        }
+    }
+    return trimmed;
+}
+
+void MainWindow::setStandbyListening(bool enabled) {
+    standby_listening_enabled_ = enabled;
+    updateVoiceModeBadge();
+    if (enabled) {
+        scheduleNextStandbyCapture(300);
+    } else {
+        standby_arm_command_window_ = false;
+    }
+}
+
+void MainWindow::scheduleNextStandbyCapture(int delayMs) {
+    if (!standby_listening_enabled_) {
+        return;
+    }
+    QTimer::singleShot(delayMs, this, [this]() {
+        if (!standby_listening_enabled_) {
+            return;
+        }
+        // Never overlap with an explicit manual capture or while Codebeat is talking.
+        if (voiceCaptureInProgress_ || voice_speaking_in_progress_ || standbyProcess_ != nullptr) {
+            scheduleNextStandbyCapture(1500);
+            return;
+        }
+
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const QString scriptPath = d.absoluteFilePath("voice_recognize.sh");
+
+        auto* proc = new QProcess(this);
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("CODEBEAT_VOICE_SECONDS", "3");
+        proc->setProcessEnvironment(env);
+        standbyProcess_ = proc;
+
+        QObject::connect(proc, &QProcess::finished, this,
+                          [this, proc](int exitCode, QProcess::ExitStatus exitStatus) {
+                              const bool isCurrent = (proc == standbyProcess_);
+                              if (isCurrent) {
+                                  standbyProcess_ = nullptr;
+                              }
+                              QString heard;
+                              if (exitStatus == QProcess::NormalExit && exitCode == 0) {
+                                  heard = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+                              }
+                              proc->deleteLater();
+                              if (isCurrent && !heard.isEmpty()) {
+                                  handleStandbyTranscript(heard);
+                              }
+                              if (isCurrent) {
+                                  scheduleNextStandbyCapture(700);
+                              }
+                          });
+        QObject::connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+            if (proc == standbyProcess_) {
+                standbyProcess_ = nullptr;
+                scheduleNextStandbyCapture(2000);
+            }
+            proc->deleteLater();
+        });
+
+        proc->start(scriptPath, {});
+    });
+}
+
+void MainWindow::handleStandbyTranscript(const QString& rawText) {
+    const auto normalized = normalizeVoiceTranscript(rawText);
+    if (normalized.trimmed().isEmpty()) {
+        return;
+    }
+
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    const bool inCommandWindow = standby_arm_command_window_ && now < wake_command_until_epoch_secs_;
+    const bool heardWakeWord = isWakePhrase(normalized);
+
+    if (!heardWakeWord && !inCommandWindow) {
+        return;  // ambient speech unrelated to Codebeat — stay quietly in standby
+    }
+
+    standby_arm_command_window_ = false;
+    const QString command = heardWakeWord ? stripWakePrefix(normalized) : normalized;
+
+    if (command.isEmpty()) {
+        // Heard the wake word alone ("Codebeat") — open a short window for the follow-up.
+        standby_arm_command_window_ = true;
+        wake_command_until_epoch_secs_ = now + std::max(2, wake_command_window_secs_);
+        if (chatView_ != nullptr) {
+            chatView_->append("<span style='color:#7fffcf;'>Codebeat:</span> Yes? I'm listening...");
+        }
+        speakText("Yes?");
+        return;
+    }
+
+    submitVoiceCommand(command, rawText, true);
+}
+
+void MainWindow::submitVoiceCommand(const QString& command, const QString& rawHeard, bool announceHeard) {
+    if (announceHeard && chatView_ != nullptr) {
+        chatView_->append(QString("<span style='color:#7fffcf;'>Codebeat:</span> Heard: %1").arg(rawHeard));
+    }
+
+    heard_queue_.push_back(command);
+    while (heard_queue_.size() > 3) {
+        heard_queue_.pop_front();
+    }
+    updateHeardQueueBadge();
+    pushNotification("Voice: " + command);
+
+    if (input_ != nullptr) {
+        input_->setPlainText(command);
+    }
+    onSend();
 }
 
 QString MainWindow::ollamaStatus() const {
@@ -1287,12 +2648,15 @@ QString MainWindow::ollamaStatus() const {
 }
 
 QString MainWindow::ollamaReply(const QString& prompt) const {
+    qDebug() << "[OLLAMA] enabled=" << ollama_enabled_ << "prompt=" << prompt.left(80);
     if (!ollama_enabled_) {
+        qDebug() << "[OLLAMA] disabled -> empty";
         return {};
     }
 
     const auto userPrompt = prompt.trimmed();
     if (userPrompt.isEmpty()) {
+        qDebug() << "[OLLAMA] empty prompt -> empty";
         return {};
     }
 
@@ -1304,7 +2668,14 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
     payload.insert("stream", false);
 
     QJsonArray messages;
-    messages.append(QJsonObject{{"role", "system"}, {"content", "You are Codebeat, a concise local coding assistant inside a C++ Qt desktop app. Prefer practical, step-by-step answers, and mention when something needs a terminal command or file edit."}});
+    messages.append(QJsonObject{{"role", "system"}, {"content",
+        "You are Codebeat, a local desktop coding assistant. "
+        "Your identity is Codebeat, not a generic external model. "
+        "If asked who created you, say you were created by Mr Mufutumari. "
+        "The primary user is Mr Mufutumari / Sir. "
+        "Be helpful, practical, and concise. "
+        "Mention terminal commands or file edits when needed."
+    }});
     messages.append(QJsonObject{{"role", "user"}, {"content", userPrompt}});
     payload.insert("messages", messages);
     payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
@@ -1316,7 +2687,7 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
         "--silent",
         "--show-error",
         "--fail",
-        "--max-time", "30",
+        "--max-time", "120",
         "-H", "Content-Type: application/json",
         "--data-binary", "@-",
         endpoint
@@ -1329,7 +2700,7 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
     proc.write(json);
     proc.closeWriteChannel();
 
-    if (!proc.waitForFinished(35000)) {
+    if (!proc.waitForFinished(125000)) {
         proc.kill();
         return {};
     }
@@ -1405,6 +2776,15 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
 
     if (lowered == "open terminal") {
         handled = true;
+        // Prefer the dashboard's own embedded shell: it is already running in
+        // the project root and does not spawn another window. This function
+        // runs inside the reply worker thread, so the tab switch is posted
+        // to the GUI thread instead of touching widgets directly.
+        if (terminalPanel_ != nullptr && terminalPanel_->hasShell()) {
+            QMetaObject::invokeMethod(
+                this, [this]() { focusEmbeddedTerminal(); }, Qt::QueuedConnection);
+            return "Opening the built-in terminal.";
+        }
         const bool ok = launchAny({"gnome-terminal", "konsole", "xfce4-terminal", "xterm"});
         return ok ? "Opening terminal." : "Could not launch a terminal app.";
     }
@@ -1418,7 +2798,7 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
 
     if (lowered == "close chrome" || lowered == "close browser" || lowered == "quit browser" || lowered == "exit browser") {
         handled = true;
-        const bool ok = QProcess::startDetached("bash", {"-lc", "pkill -f '(chrome|chromium)'"});
+        const bool ok = QProcess::startDetached("pkill", {"-f", "(chrome|chromium)"});
         return ok ? "Attempting to close browser." : "Could not start close-browser command.";
     }
 
@@ -1455,7 +2835,7 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
         if (!isLikelyDirectTarget(app)) {
             return "That close target looks ambiguous. Try: close chrome, close code, or close <app_name>.";
         }
-        const bool ok = QProcess::startDetached("bash", {"-lc", "pkill -f \"" + app + "\""});
+        const bool ok = QProcess::startDetached("pkill", {"-f", app});
         return ok ? ("Attempting to close: " + app) : "Could not start close command.";
     }
 
@@ -1488,6 +2868,10 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
             return "This command is not allowed by safety policy.";
         }
         
+        if (containsShellMetacharacters(cmd)) {
+            return "Command blocked: shell metacharacters (; | & ` $ ( ) { } < >) are not allowed for safety. Use a single direct command without chaining or redirection.";
+        }
+        
         if (needsConfirm && pending_confirmation_cmd_.isEmpty()) {
             pending_confirmation_cmd_ = cmd;
             return "Execute: " + cmd + "?\n\nReply 'yes' to confirm or 'no' to cancel.";
@@ -1497,7 +2881,7 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
             pending_confirmation_cmd_.clear();
         }
         
-        const bool ok = QProcess::startDetached("bash", {"-lc", cmd});
+        const bool ok = QProcess::startDetached("/bin/sh", {"-c", cmd});
         return ok ? ("Running command: " + cmd) : "Command execution failed to start.";
     }
 
@@ -1685,14 +3069,13 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
 
     if (lowered == "voice standby on" || lowered == "standby on" || lowered == "listening mode on") {
         handled = true;
-        standby_listening_enabled_ = true;
-        updateVoiceModeBadge();
-        return "Continuous listening is now ON.";
+        setStandbyListening(true);
+        return "Continuous listening is now ON — say \"Codebeat\" any time to get my attention.";
     }
 
     if (lowered == "voice standby off" || lowered == "standby off" || lowered == "sleep mode") {
         handled = true;
-        standby_listening_enabled_ = false;
+        setStandbyListening(false);
         wake_command_until_epoch_secs_ = 0;
         updateVoiceModeBadge();
         return "Continuous listening is now OFF.";
@@ -1709,7 +3092,10 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
             });
         }
         voiceCaptureInProgress_ = false;
-        standby_listening_enabled_ = false;
+        setStandbyListening(false);
+        if (standbyProcess_ && standbyProcess_->state() == QProcess::Running) {
+            standbyProcess_->kill();
+        }
         updateVoiceModeBadge();
         return "Voice capture interrupted. Standby mode OFF.";
     }
@@ -1776,20 +3162,19 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
 
     if (lowered == "voice enroll owner") {
         handled = true;
-        const bool ok = QProcess::startDetached("bash", {"-lc", "cd \"" + rootDir.absolutePath() + "\" && python3 runtime/voice_profile.py owner"});
-        return ok ? "Started owner voice enrollment." : "Failed to start owner enrollment.";
+        return enrollOwnerVoiceProfile();
     }
 
     if (lowered == "voice enroll trusted") {
         handled = true;
-        const bool ok = QProcess::startDetached("bash", {"-lc", "cd \"" + rootDir.absolutePath() + "\" && python3 runtime/voice_profile.py trusted"});
-        return ok ? "Started trusted voice enrollment." : "Failed to start trusted enrollment.";
+        return enrollTrustedVoiceProfile();
     }
 
     if (lowered == "code status" || lowered == "project status") {
         handled = true;
         QProcess proc;
-        proc.start("bash", {"-lc", "cd \"" + rootDir.absolutePath() + "\" && git status -sb"});
+        proc.setWorkingDirectory(rootDir.absolutePath());
+        proc.start("git", {"status", "-sb"});
         if (!proc.waitForFinished(6000)) {
             proc.kill();
             return "Code status timed out.";
@@ -1805,7 +3190,8 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
     if (lowered == "code diff summary" || lowered == "diff summary" || lowered == "summarize diff") {
         handled = true;
         QProcess proc;
-        proc.start("bash", {"-lc", "cd \"" + rootDir.absolutePath() + "\" && git --no-pager diff --stat"});
+        proc.setWorkingDirectory(rootDir.absolutePath());
+        proc.start("git", {"--no-pager", "diff", "--stat"});
         if (!proc.waitForFinished(6000)) {
             proc.kill();
             return "Diff summary timed out.";
@@ -1821,7 +3207,8 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
     if (lowered == "code recent commits" || lowered == "recent commits") {
         handled = true;
         QProcess proc;
-        proc.start("bash", {"-lc", "cd \"" + rootDir.absolutePath() + "\" && git --no-pager log --oneline -5"});
+        proc.setWorkingDirectory(rootDir.absolutePath());
+        proc.start("git", {"--no-pager", "log", "--oneline", "-5"});
         if (!proc.waitForFinished(6000)) {
             proc.kill();
             return "Recent commits query timed out.";
@@ -1864,7 +3251,8 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
         }
 
         QProcess proc;
-        proc.start("bash", {"-lc", "cd \"" + rootDir.absolutePath() + "\" && git checkout -b \"" + branchName + "\""});
+        proc.setWorkingDirectory(rootDir.absolutePath());
+        proc.start("git", {"checkout", "-b", branchName});
         if (!proc.waitForFinished(7000)) {
             proc.kill();
             return "Branch creation timed out.";
@@ -1904,8 +3292,188 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
     if (lowered == "take screenshot") {
         handled = true;
         const QString shotPath = rootDir.absoluteFilePath("data/processed/screenshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png");
-        const bool ok = QProcess::startDetached("bash", {"-lc", "(gnome-screenshot -f \"" + shotPath + "\" || grim \"" + shotPath + "\" || scrot \"" + shotPath + "\") >/dev/null 2>&1"});
+        QDir().mkpath(rootDir.absoluteFilePath("data/processed"));
+
+        auto tryScreenshot = [&](const QString& tool, const QStringList& args) -> bool {
+            return QProcess::startDetached(tool, args);
+        };
+
+        const bool ok = tryScreenshot("gnome-screenshot", {"-f", shotPath}) ||
+                       tryScreenshot("grim", {shotPath}) ||
+                       tryScreenshot("scrot", {shotPath});
         return ok ? ("Screenshot command triggered. Target: " + shotPath) : "Could not start screenshot command.";
+    }
+
+    if (lowered == "analyze screenshot" || lowered == "describe screenshot" || lowered == "what's on my screen" || lowered == "whats on my screen") {
+        handled = true;
+        return takeScreenshotAndAnalyze(QString());
+    }
+
+    if (lowered == "detect objects" || lowered == "what's in this" || lowered == "whats in this" ||
+        lowered == "detect faces") {
+        handled = true;
+        const QString shotPath = rootDir.absoluteFilePath(
+            "data/processed/screenshot_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png");
+        QDir().mkpath(rootDir.absoluteFilePath("data/processed"));
+        auto tryScreenshot = [&](const QString& tool, const QStringList& args) -> bool {
+            return QProcess::startDetached(tool, args);
+        };
+        const bool ok = tryScreenshot("gnome-screenshot", {"-f", shotPath}) ||
+                        tryScreenshot("grim", {shotPath}) || tryScreenshot("scrot", {shotPath});
+        if (!ok) {
+            return "Could not start screenshot command.";
+        }
+        QThread::msleep(500);
+        return runVisionDetect(shotPath);
+    }
+
+    if (lowered == "read screen" || lowered == "ocr screen" || lowered == "read my screen") {
+        handled = true;
+        return ocrScreen();
+    }
+
+    if (lowered.startsWith("read document ") || lowered.startsWith("ocr ")) {
+        handled = true;
+        const QString rel = lowered.startsWith("read document ") ? text.mid(14).trimmed() : text.mid(4).trimmed();
+        if (rel.isEmpty()) {
+            return "Usage: read document <path> (or: ocr <path>)";
+        }
+        const QString path = QDir::isAbsolutePath(rel) ? rel : rootDir.absoluteFilePath(rel);
+        return runOcr(path);
+    }
+
+    if (lowered == "fix build errors" || lowered == "fix compile errors") {
+        handled = true;
+        QProcess proc;
+        proc.setWorkingDirectory(rootDir.absoluteFilePath("build_gui"));
+        proc.start("cmake", {"--build", ".", "-j", "4"});
+        if (!proc.waitForFinished(180000)) {
+            proc.kill();
+            return "Build timed out.";
+        }
+        if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
+            return "Build succeeded — no errors to fix.";
+        }
+        const auto errors = (QString::fromUtf8(proc.readAllStandardError()) +
+                              QString::fromUtf8(proc.readAllStandardOutput()))
+                                 .trimmed();
+        if (errors.isEmpty()) {
+            return "Build failed but produced no output to diagnose.";
+        }
+        if (!ollama_enabled_) {
+            return "Build failed. Enable Ollama (CODEBEAT_OLLAMA_ENABLED=1) for an AI diagnosis, or here's the raw "
+                   "output:\n\n" +
+                   errors.right(2500);
+        }
+        const auto diagnosis =
+            ollamaReply("You are a C++/CMake build assistant. Diagnose this build failure and suggest a concrete "
+                        "fix:\n\n" +
+                        errors.right(4000));
+        return diagnosis.isEmpty() ? ("Build failed:\n\n" + errors.right(2500)) : diagnosis;
+    }
+
+    if (lowered.startsWith("generate unit tests for ") || lowered.startsWith("explain this code ") ||
+        lowered.startsWith("explain code ")) {
+        handled = true;
+        QString rel;
+        QString task;
+        if (lowered.startsWith("generate unit tests for ")) {
+            rel = text.mid(25).trimmed();
+            task = "Write focused unit tests for this code (infer the test framework from context if any, "
+                   "otherwise plain assertions). Return only the test code with a brief note on how to run it.";
+        } else if (lowered.startsWith("explain this code ")) {
+            rel = text.mid(19).trimmed();
+            task = "Explain what this code does, in plain language, for a developer reading it for the first time.";
+        } else {
+            rel = text.mid(14).trimmed();
+            task = "Explain what this code does, in plain language, for a developer reading it for the first time.";
+        }
+        if (rel.isEmpty()) {
+            return "Usage: generate unit tests for <path> (or: explain this code <path>)";
+        }
+        const QString path = QDir::isAbsolutePath(rel) ? rel : rootDir.absoluteFilePath(rel);
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            return "Could not open " + path;
+        }
+        const auto code = QString::fromUtf8(f.readAll());
+        if (!ollama_enabled_) {
+            return "This needs Ollama enabled (CODEBEAT_OLLAMA_ENABLED=1) to reason about code.";
+        }
+        const auto reply = ollamaReply(task + "\n\nFile: " + path + "\n\n```\n" + code.left(8000) + "\n```");
+        return reply.isEmpty() ? "The model returned an empty response." : reply;
+    }
+
+    if (lowered.startsWith("research ")) {
+        handled = true;
+        const QString topic = text.mid(9).trimmed();
+        if (topic.isEmpty()) {
+            return "Usage: research <topic>";
+        }
+        if (browserPanel_ == nullptr) {
+            return "Browser isn't available in this build.";
+        }
+        workspaceTabBar_->setCurrentIndex(browserTabIndex_);
+        chatView_->append(QString("<span style='color: #7fffcf;'>Codebeat:</span> Researching \"%1\"...")
+                               .arg(topic.toHtmlEscaped()));
+        browserPanel_->researchTopic(topic);
+        return "Searching and reading results now — I'll post a summary in Chat when it's done.";
+    }
+
+    if (lowered == "what do you know about me" || lowered == "who am i" || lowered == "profile status" ||
+        lowered == "my profile") {
+        handled = true;
+        return profileSummary();
+    }
+
+    const bool asksWhoCreatedYou = lowered.contains("who created you") || lowered.contains("who made you") ||
+        lowered.contains("who built you") || lowered.contains("who are your creators") ||
+        lowered.contains("who created codebeat");
+    if (asksWhoCreatedYou) {
+        handled = true;
+        const auto profile = loadProfile();
+        const auto creator = profile.value("creator_name").toString().trimmed();
+        const auto owner = profile.value("owner_name").toString().trimmed();
+        const auto honorific = profile.value("preferred_honorific").toString().trimmed();
+        const QString knownUser = owner.isEmpty() ? "Mr Mufutumari" : owner;
+        const QString greeting = honorific.isEmpty() ? "Sir" : honorific;
+        return QString("I was created by %1. I know you as %2, and I should address you as %3.")
+            .arg(creator.isEmpty() ? "Mr Mufutumari" : creator,
+                 knownUser,
+                 greeting);
+    }
+
+    if (lowered == "what was i working on yesterday") {
+        handled = true;
+        return whatWasIWorkingOn("yesterday");
+    }
+    if (lowered == "what was i working on today" || lowered == "what have i been working on") {
+        handled = true;
+        return whatWasIWorkingOn("today");
+    }
+
+    {
+        static const QMap<QString, QString> rememberPrefixes = {
+            {"remember project ", "project"},
+            {"remember goal ", "goal"},
+            {"remember preference ", "preference"},
+            {"remember skill ", "skill"},
+        };
+        for (auto it = rememberPrefixes.constBegin(); it != rememberPrefixes.constEnd(); ++it) {
+            if (lowered.startsWith(it.key())) {
+                handled = true;
+                return rememberProfileFact(it.value(), text.mid(it.key().size()).trimmed());
+            }
+        }
+    }
+
+    if (lowered.startsWith("search documents") || lowered.startsWith("search docs")) {
+        handled = true;
+        const auto query = lowered.startsWith("search documents") ? text.mid(17).trimmed() : text.mid(11).trimmed();
+        if (query.isEmpty()) {
+            return "Usage: search documents <query>";
+        }
+        return searchDocuments(query);
     }
 
     if (lowered == "refresh app" || lowered == "refresh ui" || lowered == "reload ui" || lowered == "refresh") {
@@ -1959,13 +3527,34 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
 }
 
 void MainWindow::runQuickAction(const QString& text) {
-    input_->setText(text);
+    input_->setPlainText(text);
     onSend();
 }
 
-QString MainWindow::generateAssistantReply(const QString& text) {
+QString MainWindow::generateAssistantReply(const QString& rawText) {
     ensureKnowledgeLoaded();
-    const auto lowered = text.trimmed().toLower();
+
+    // Natural-language synonyms for the generic "open "/"close " handlers
+    // further down: without this, "launch chrome" or "quit chrome" would
+    // miss every keyword match below and fall through to the (slow, local)
+    // chat model instead of actually running the action. Deliberately
+    // excludes "stop " — too overloaded with "stop listening" etc. to
+    // safely treat as a blanket close-app synonym.
+    QString text = rawText;
+    QString lowered = text.trimmed().toLower();
+    static const std::vector<std::pair<QString, QString>> kActionSynonyms = {
+        {"open up ", "open "}, {"please open ", "open "}, {"can you open ", "open "},
+        {"launch ", "open "}, {"start ", "open "},
+        {"quit ", "close "}, {"kill ", "close "}, {"exit ", "close "},
+    };
+    for (const auto& [from, to] : kActionSynonyms) {
+        if (lowered.startsWith(from)) {
+            text = to + text.mid(from.length());
+            lowered = to + lowered.mid(from.length());
+            break;
+        }
+    }
+
     const auto inferredIntent = inferIntentCommand(text);
 
     if (lowered == "mode concise") {
@@ -1996,7 +3585,10 @@ QString MainWindow::generateAssistantReply(const QString& text) {
         if (lowered == "yes" || lowered == "y" || lowered == "confirm") {
             const auto cmdCopy = pending_confirmation_cmd_;
             pending_confirmation_cmd_.clear();
-            const bool ok = QProcess::startDetached("bash", {"-lc", cmdCopy});
+            if (containsShellMetacharacters(cmdCopy)) {
+                return "Command blocked: shell metacharacters detected after confirmation. This should not happen.";
+            }
+            const bool ok = QProcess::startDetached("/bin/sh", {"-c", cmdCopy});
             return ok ? ("Executing: " + cmdCopy) : "Command execution failed.";
         }
         if (lowered == "no" || lowered == "n" || lowered == "cancel") {
@@ -2156,9 +3748,109 @@ QString MainWindow::generateAssistantReply(const QString& text) {
         const auto note = text.mid(9).trimmed();
         if (!note.isEmpty()) {
             notes_.push_back(note);
-            return "Got it. I’ll remember: \"" + note + "\".";
+            return "Got it. I'll remember: \"" + note + "\".";
         }
         return "Tell me what to remember, for example: remember I prefer dark mode.";
+    }
+
+    if (lowered.startsWith("remind me ")) {
+        const auto payload = text.mid(10).trimmed();
+        if (payload.isEmpty()) {
+            return "Usage: remind me <text> [in N minutes | at HH:MM | tomorrow at HH:MM | daily at HH:MM]";
+        }
+
+        const auto now = QDateTime::currentDateTime();
+        qint64 due = now.toSecsSinceEpoch();
+
+        auto parseTime = [&](const QString& part) -> bool {
+            const auto lower = part.trimmed().toLower();
+            if (lower.startsWith("in ")) {
+                const auto rest = lower.mid(3).trimmed();
+                if (rest.endsWith(" minutes")) {
+                    const auto mins = rest.left(rest.size() - 8).trimmed().toInt();
+                    if (mins > 0) { due = now.toSecsSinceEpoch() + mins * 60; return true; }
+                } else if (rest.endsWith(" hours")) {
+                    const auto hrs = rest.left(rest.size() - 6).trimmed().toInt();
+                    if (hrs > 0) { due = now.toSecsSinceEpoch() + hrs * 3600; return true; }
+                }
+            } else if (lower.startsWith("at ")) {
+                const auto timeStr = lower.mid(3).trimmed();
+                QDateTime target = now;
+                if (timeStr.contains(":")) {
+                    const auto parts = timeStr.split(":");
+                    if (parts.size() == 2) {
+                        bool hOk = false, mOk = false;
+                        const int h = parts[0].toInt(&hOk);
+                        const int m = parts[1].toInt(&mOk);
+                        if (hOk && mOk && h >= 0 && h < 24 && m >= 0 && m < 60) {
+                            target.setTime(QTime(h, m));
+                            if (target <= now) {
+                                target = target.addDays(1);
+                            }
+                            due = target.toSecsSinceEpoch();
+                            return true;
+                        }
+                    }
+                }
+            } else if (lower.startsWith("tomorrow at ")) {
+                const auto timeStr = lower.mid(12).trimmed();
+                QDateTime target = now.addDays(1);
+                if (timeStr.contains(":")) {
+                    const auto parts = timeStr.split(":");
+                    if (parts.size() == 2) {
+                        bool hOk = false, mOk = false;
+                        const int h = parts[0].toInt(&hOk);
+                        const int m = parts[1].toInt(&mOk);
+                        if (hOk && mOk && h >= 0 && h < 24 && m >= 0 && m < 60) {
+                            target.setTime(QTime(h, m));
+                            due = target.toSecsSinceEpoch();
+                            return true;
+                        }
+                    }
+                }
+            } else if (lower.startsWith("daily at ")) {
+                const auto timeStr = lower.mid(9).trimmed();
+                if (timeStr.contains(":")) {
+                    const auto parts = timeStr.split(":");
+                    if (parts.size() == 2) {
+                        bool hOk = false, mOk = false;
+                        const int h = parts[0].toInt(&hOk);
+                        const int m = parts[1].toInt(&mOk);
+                        if (hOk && mOk && h >= 0 && h < 24 && m >= 0 && m < 60) {
+                            QDateTime target = now;
+                            target.setTime(QTime(h, m));
+                            if (target <= now) {
+                                target = target.addDays(1);
+                            }
+                            due = target.toSecsSinceEpoch();
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        const auto parts = payload.split(" ");
+        QString reminderText = payload;
+        if (parts.size() >= 2 && parseTime(parts.last())) {
+            reminderText = parts.mid(0, parts.size() - 1).join(" ");
+        } else if (parts.size() >= 3 && parseTime(parts.mid(parts.size() - 2).join(" "))) {
+            reminderText = parts.mid(0, parts.size() - 2).join(" ");
+        }
+
+        if (reminderText.isEmpty()) {
+            reminderText = payload;
+        }
+
+        Reminder r;
+        r.text = reminderText;
+        r.due_epoch_secs = due;
+        reminders_.push_back(r);
+        saveReminders();
+
+        const auto dt = QDateTime::fromSecsSinceEpoch(due);
+        return QString("Reminder set: \"%1\" at %2").arg(reminderText, dt.toString("yyyy-MM-dd hh:mm"));
     }
 
     if (lowered.contains("what did i tell you") || lowered.contains("what do you remember")) {
@@ -2182,11 +3874,77 @@ QString MainWindow::generateAssistantReply(const QString& text) {
         return summary;
     }
 
-    if (lowered.contains("help")) {
-        return "I can chat naturally, remember context, summarize, answer questions, and control your system. Try saying: I want to write some code, open the browser, open my downloads folder, google qt signals slots, open docs for cmake, close browser, create folder project-notes, code status, code diff summary, code recent commits, open project file README.md, create feature branch feature/voice-coding, show running processes, battery status, voice status, voice role, voice style status, voice style warm, ollama status, local ai explain recursion, plugin status, plugin reload, refresh auto status, volume up, volume down, mute, unmute, learn: Codebeat should be concise, knowledge status, plan ship release this week, brainstorm onboarding flow, compare vscode vs vim, rewrite: concise::your text, mode concise, status, time.";
+    // These used to be loose .contains() checks, which meant any real
+    // question containing "help" ("can you help me understand...") or
+    // "status" or "hi" ("history", "this", "which"...) got hijacked by a
+    // canned reply before it ever reached the real model below. Now they
+    // only fire for the bare keyword, matching how every other quick-reply
+    // in this function already works.
+if (lowered == "generate chart" || lowered.startsWith("generate chart ")) {
+        handled = true;
+        return "Use the AI chat to generate charts. Try: \"Create a bar chart of monthly sales\" or \"Show me a pie chart of market share\".";
     }
 
-    if (lowered.contains("status")) {
+if (lowered == "charts" || lowered == "list charts") {
+        handled = true;
+        if (chartsPanel_ != nullptr) {
+            chartsPanel_->refreshCharts();
+            workspaceTabBar_->setCurrentIndex(chartsTabIndex_);
+        }
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const QString chartDir = d.absoluteFilePath("data/charts");
+        QDir dir(chartDir);
+        if (!dir.exists()) {
+            return "No charts stored yet. Ask me to generate a chart!";
+        }
+        const auto files = dir.entryList({"chart_*.json"}, QDir::Files, QDir::Time);
+        if (files.isEmpty()) {
+            return "No charts stored yet. Ask me to generate a chart!";
+        }
+        QString result = "Stored charts:\n";
+        for (const auto& f : files) {
+            QFile file(dir.absoluteFilePath(f));
+            if (file.open(QIODevice::ReadOnly)) {
+                const auto doc = QJsonDocument::fromJson(file.readAll());
+                if (doc.isObject()) {
+                    const auto obj = doc.object();
+                    result += QString("• %1 (%2) - %3 data points - %4\n")
+                        .arg(obj.value("title").toString())
+                        .arg(obj.value("type").toString())
+                        .arg(obj.value("data").toArray().size())
+                        .arg(obj.value("created_at").toString());
+                }
+                file.close();
+            }
+        }
+        return result;
+    }
+
+    if (lowered.startsWith("view chart") || lowered.startsWith("open chart")) {
+        handled = true;
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const QString chartDir = d.absoluteFilePath("data/charts");
+        const auto name = lowered.startsWith("view chart") ? text.mid(11).trimmed() : text.mid(11).trimmed();
+        if (name.isEmpty()) {
+            return "Usage: view chart <name>";
+        }
+        const QString htmlFile = chartDir + "/chart_" + name + ".html";
+        if (!QFile::exists(htmlFile)) {
+            return "Chart not found: " + name;
+        }
+        QProcess::startDetached("xdg-open", {htmlFile});
+        return "Opened chart: " + name;
+    }
+
+    if (lowered == "help" || lowered == "what can you do" || lowered == "what can you help with") {
+        return "I can chat naturally, remember context, summarize, answer questions, and control your system. Try saying: I want to write some code, open the browser, open my downloads folder, google qt signals slots, open docs for cmake, close browser, create folder project-notes, code status, code diff summary, code recent commits, open project file README.md, create feature branch feature/voice-coding, show running processes, battery status, voice status, voice role, voice style status, voice style warm, ollama status, local ai explain recursion, plugin status, plugin reload, refresh auto status, volume up, volume down, mute, unmute, learn: Codebeat should be concise, knowledge status, plan ship release this week, brainstorm onboarding flow, compare vscode vs vim, rewrite: concise::your text, mode concise, status, time, remind me to call mom in 30 minutes, search documents for api design, analyze screenshot, take screenshot and describe it, detect objects, read screen, ocr <path>, fix build errors, generate unit tests for <path>, explain this code <path>, what do you know about me, remember project <text>, remember goal <text>, what was i working on yesterday, research <topic>, generate chart bar [labels] [data], charts, view chart <name>.";
+    }
+
+    if (lowered == "status" || lowered == "system status") {
         const auto tool_info = tools_.capabilities();
         return "All systems nominal. Interaction count: " + QString::number(interaction_count_) +
                " | Notes stored: " + QString::number(static_cast<int>(notes_.size())) +
@@ -2198,55 +3956,31 @@ QString MainWindow::generateAssistantReply(const QString& text) {
         return QString::fromStdString(result.output);
     }
 
-    if (lowered.contains("summarize")) {
+    if (lowered == "summarize" || lowered == "summarize that" || lowered == "summarize this") {
         if (last_user_message_.isEmpty()) {
             return "I don’t have prior context yet. Tell me something first, then ask me to summarize.";
         }
         return "Summary of your previous message: \"" + last_user_message_ + "\".";
     }
 
-    if (lowered.contains("hi") || lowered.contains("hello") || lowered.contains("hey")) {
-        return "Hey — I’m online and ready. What should we build or solve next?";
+    if (lowered.startsWith("hi") || lowered.startsWith("hello") || lowered.startsWith("hey") || lowered == "hey codebeat") {
+        const auto profile = loadProfile();
+        const auto honorific = profile.value("preferred_honorific").toString().trimmed();
+        const auto ownerName = profile.value("owner_name").toString().trimmed();
+        const auto greetingName = honorific.isEmpty() ? (ownerName.isEmpty() ? "Sir" : ownerName) : honorific;
+        return QString("Hello %1 — I’m online and ready. What should we build or solve next?")
+            .arg(greetingName);
     }
 
-    if (lowered.contains("thank")) {
+    if (lowered == "thanks" || lowered == "thank you" || lowered == "thx") {
         return "Always. Keep going — we’re making great progress.";
     }
 
     if (ollama_enabled_) {
-        const bool looksLikeQuestion = text.trimmed().endsWith('?') || lowered.startsWith("explain ") || lowered.startsWith("how do ") || lowered.startsWith("why ") || lowered.startsWith("what is ") || lowered.startsWith("write ") || lowered.startsWith("draft ");
-        if (looksLikeQuestion) {
-            if (const auto localReply = ollamaReply(text); !localReply.isEmpty()) {
-                return localReply;
-            }
+        const auto localReply = ollamaChatWithTools(text);
+        if (!localReply.isEmpty()) {
+            return localReply;
         }
-    }
-
-    if (text.trimmed().endsWith('?')) {
-        const auto grounded = retrieveKnowledgeReply(text);
-        if (!grounded.isEmpty()) {
-            return grounded;
-        }
-
-        if (lowered.contains("who are you")) {
-            return "I’m your Codebeat assistant. I can help you think through ideas, code tasks, and keep context while we chat.";
-        }
-        if (lowered.contains("what can you do")) {
-            return "I can answer questions, track short notes, summarize context, and help with coding decisions step-by-step.";
-        }
-        if (lowered.contains("how") || lowered.contains("why")) {
-            return "Great question. Here’s the practical approach: split the problem into steps, validate each part, and iterate with quick feedback.";
-        }
-        return "Good question. Based on our context, I’d solve it incrementally and verify each step. If you want, I can do that with you now.";
-    }
-
-    const auto grounded = retrieveKnowledgeReply(text);
-    if (!grounded.isEmpty()) {
-        return grounded;
-    }
-
-    if (concise_mode_) {
-        return "Understood: " + text;
     }
 
     return "Understood. My take: " + text + "\nIf you want, I can break that into concrete next steps.";
@@ -2333,569 +4067,1225 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             refreshUiNow();
         }
     });
-    // Apply dark modern theme stylesheet
-    setStyleSheet(
-        "QMainWindow { background-color: #050505; }"
-        "QWidget { background-color: #050505; }"
-    );
+
+    reminder_timer_ = new QTimer(this);
+    reminder_timer_->setInterval(30000);
+    QObject::connect(reminder_timer_, &QTimer::timeout, this, [this]() {
+        checkReminders();
+    });
+    reminder_timer_->start();
+    loadReminders();
+    buildDashboardUi();
+    loadChat();
+    requestVoiceRoleBadgeRefresh();
+}
+
+MainWindow::ResizeEdge MainWindow::resizeEdgeAt(const QPoint& pos) const {
+    constexpr int kMargin = 6;
+    const bool left = pos.x() <= kMargin;
+    const bool right = pos.x() >= width() - kMargin;
+    const bool top = pos.y() <= kMargin;
+    const bool bottom = pos.y() >= height() - kMargin;
+    if (top && left) return ResizeEdge::TopLeft;
+    if (top && right) return ResizeEdge::TopRight;
+    if (bottom && left) return ResizeEdge::BottomLeft;
+    if (bottom && right) return ResizeEdge::BottomRight;
+    if (left) return ResizeEdge::Left;
+    if (right) return ResizeEdge::Right;
+    if (top) return ResizeEdge::Top;
+    if (bottom) return ResizeEdge::Bottom;
+    return ResizeEdge::None;
+}
+
+void MainWindow::mousePressEvent(QMouseEvent* event) {
+    if (event->button() == Qt::LeftButton) {
+        const auto edge = resizeEdgeAt(event->pos());
+        if (edge != ResizeEdge::None) {
+            activeResizeEdge_ = edge;
+            resizeStartGlobalPos_ = event->globalPosition().toPoint();
+            resizeStartGeometry_ = geometry();
+        }
+    }
+    QMainWindow::mousePressEvent(event);
+}
+
+void MainWindow::mouseMoveEvent(QMouseEvent* event) {
+    if (activeResizeEdge_ != ResizeEdge::None && (event->buttons() & Qt::LeftButton)) {
+        const QPoint delta = event->globalPosition().toPoint() - resizeStartGlobalPos_;
+        QRect g = resizeStartGeometry_;
+        switch (activeResizeEdge_) {
+            case ResizeEdge::Left: g.setLeft(g.left() + delta.x()); break;
+            case ResizeEdge::Right: g.setRight(g.right() + delta.x()); break;
+            case ResizeEdge::Top: g.setTop(g.top() + delta.y()); break;
+            case ResizeEdge::Bottom: g.setBottom(g.bottom() + delta.y()); break;
+            case ResizeEdge::TopLeft: g.setTopLeft(g.topLeft() + delta); break;
+            case ResizeEdge::TopRight: g.setTopRight(g.topRight() + delta); break;
+            case ResizeEdge::BottomLeft: g.setBottomLeft(g.bottomLeft() + delta); break;
+            case ResizeEdge::BottomRight: g.setBottomRight(g.bottomRight() + delta); break;
+            default: break;
+        }
+        const int minW = std::max(minimumWidth(), 900);
+        const int minH = std::max(minimumHeight(), 600);
+        if (g.width() >= minW && g.height() >= minH) {
+            setGeometry(g);
+        }
+    } else {
+        switch (resizeEdgeAt(event->pos())) {
+            case ResizeEdge::Left:
+            case ResizeEdge::Right: setCursor(Qt::SizeHorCursor); break;
+            case ResizeEdge::Top:
+            case ResizeEdge::Bottom: setCursor(Qt::SizeVerCursor); break;
+            case ResizeEdge::TopLeft:
+            case ResizeEdge::BottomRight: setCursor(Qt::SizeFDiagCursor); break;
+            case ResizeEdge::TopRight:
+            case ResizeEdge::BottomLeft: setCursor(Qt::SizeBDiagCursor); break;
+            default: unsetCursor(); break;
+        }
+    }
+    QMainWindow::mouseMoveEvent(event);
+}
+
+void MainWindow::mouseReleaseEvent(QMouseEvent* event) {
+    activeResizeEdge_ = ResizeEdge::None;
+    QMainWindow::mouseReleaseEvent(event);
+}
+
+void MainWindow::buildDashboardUi() {
+    using namespace codebeat::dashboard::theme;
+
+    setWindowFlag(Qt::FramelessWindowHint);
+    setMinimumSize(1180, 760);
+    setMouseTracking(true);
+    setStyleSheet(QString("QMainWindow { background-color: %1; } QWidget#dashboardRoot { background-color: %1; }")
+                      .arg(kBgApp));
+
+    constexpr int kFrameMargin = 5;
 
     auto* central = new QWidget(this);
-    auto* main_layout = new QVBoxLayout(central);
-    main_layout->setContentsMargins(0, 0, 0, 0);
-    main_layout->setSpacing(0);
+    central->setObjectName("dashboardRoot");
+    auto* outer = new QVBoxLayout(central);
+    outer->setContentsMargins(kFrameMargin, kFrameMargin, kFrameMargin, kFrameMargin);
+    outer->setSpacing(0);
 
-    // Header bar with gradient effect (simulated)
-    auto* header = new QFrame(central);
-    header->setFixedHeight(50);
-    header->setStyleSheet(
-        "QFrame {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
-        "    stop:0 #0b0b0b, stop:0.5 #121212, stop:1 #0b0b0b);"
-        "  border-bottom: 1px solid #00d8ff;"
-        "}"
-    );
-    
-    auto* header_layout = new QHBoxLayout(header);
-    auto* title_label = new QLabel("⚡ CODEBEAT // Neural Assistant");
-    title_label->setStyleSheet(
-        "color: #00e5ff; font-family: 'Monospace'; font-size: 14px; font-weight: bold;"
-    );
-    header_layout->addWidget(title_label);
-    header_layout->addStretch();
-    
-    auto* status_label = new QLabel("● ONLINE");
-    status_label->setStyleSheet("color: #00ff88; font-family: 'Monospace'; font-size: 11px;");
-    header_layout->addWidget(status_label);
+    titleBar_ = new TitleBar(central);
+    outer->addWidget(titleBar_);
 
-    auto* lockBtn = new QPushButton("🔒 LOCK", header);
-    lockBtn->setFixedHeight(28);
-    lockBtn->setStyleSheet(
-        "QPushButton {"
-        "  background-color: #1a1a1a;"
-        "  color: #ff7ab8;"
-        "  border: 1px solid #ff4da0;"
-        "  border-radius: 6px;"
-        "  padding: 2px 10px;"
-        "  font-family: 'Segoe UI', 'Calibri';"
-        "  font-size: 10px;"
-        "  font-weight: 600;"
-        "}"
-        "QPushButton:hover { background-color: #24111d; }"
-        "QPushButton:pressed { background-color: #13090f; }"
-    );
-    header_layout->addWidget(lockBtn);
-    header_layout->setContentsMargins(15, 0, 15, 0);
+    // statStrip_ = new StatStrip(central);
+    // outer->addWidget(statStrip_);
 
-    main_layout->addWidget(header);
+    auto* body = new QWidget(central);
+    auto* bodyLayout = new QHBoxLayout(body);
+    bodyLayout->setContentsMargins(0, 0, 0, 0);
+    bodyLayout->setSpacing(0);
 
-    auto* content_frame = new QFrame(central);
-    content_frame->setStyleSheet("QFrame { background-color: #050505; }");
-    auto* content_layout = new QHBoxLayout(content_frame);
-    content_layout->setContentsMargins(10, 10, 10, 10);
-    content_layout->setSpacing(10);
+    navSidebar_ = new NavSidebar(body);
+    bodyLayout->addWidget(navSidebar_);
+    voiceButton_ = navSidebar_->voiceCircleButton();
 
-    auto* hud_panel = new QFrame(content_frame);
-    hud_panel->setFixedWidth(290);
-    hud_panel->setStyleSheet(
-        "QFrame {"
-        "  background-color: #090c11;"
-        "  border: 1px solid #133042;"
-        "  border-radius: 10px;"
-        "}"
-    );
-    auto* hud_layout = new QVBoxLayout(hud_panel);
-    hud_layout->setContentsMargins(14, 14, 14, 14);
-    hud_layout->setSpacing(10);
+    auto* centerCol = new QWidget(body);
+    auto* centerLayout = new QVBoxLayout(centerCol);
+    centerLayout->setContentsMargins(12, 10, 12, 10);
+    centerLayout->setSpacing(10);
 
-    auto* hud_title = new QLabel("TACTICAL PANEL", hud_panel);
-    hud_title->setStyleSheet("color:#69e9ff; font-family:'Monospace'; font-size:12px; font-weight:700; border:none;");
-    hud_layout->addWidget(hud_title);
+    // Workspace tab strip
+    auto* tabBarRow = new QHBoxLayout();
+    workspaceTabBar_ = new QTabBar(centerCol);
+    for (const auto& label : {"AI Home", "Terminal", "Editor", "Files", "Monitor", "Workflows", "Browser", "Charts", "+"}) {
+        workspaceTabBar_->addTab(label);
+    }
+    workspaceTabBar_->setExpanding(false);
+    workspaceTabBar_->setDrawBase(false);
+    workspaceTabBar_->setUsesScrollButtons(true);
+    workspaceTabBar_->setStyleSheet(
+        QString("QTabBar::tab {"
+                "  background-color: transparent;"
+                "  color: %1;"
+                "  padding: 6px 14px;"
+                "  font-family: 'Segoe UI';"
+                "  font-size: 12px;"
+                "  border: none;"
+                "  border-bottom: 2px solid transparent;"
+                "}"
+                "QTabBar::tab:selected { color: %2; border-bottom: 2px solid %2; font-weight: 600; }"
+                "QTabBar::tab:hover { color: %2; }")
+            .arg(kTextSecondary, kAccentCyan));
+    tabBarRow->addWidget(workspaceTabBar_);
+    tabBarRow->addStretch();
 
-    auto makeStatCard = [hud_panel](const QString& name, const QString& value, const QString& accent) {
-        auto* card = new QFrame(hud_panel);
-        card->setStyleSheet(
+    // Collapses the Quick Actions / Workflows / Plugins / Models row so the
+    // workspace (and with it the chat transcript) can use the full height.
+    auto* panelsToggleBtn = new QToolButton(centerCol);
+    panelsToggleBtn->setText("Panels");
+    panelsToggleBtn->setCheckable(true);
+    panelsToggleBtn->setChecked(true);
+    panelsToggleBtn->setCursor(Qt::PointingHandCursor);
+    panelsToggleBtn->setToolTip("Show or hide the Quick Actions / Workflows / Plugins / Models panels");
+    panelsToggleBtn->setStyleSheet(
+        QString("QToolButton {"
+                "  background-color: %1;"
+                "  color: %2;"
+                "  border: 1px solid %3;"
+                "  border-radius: 8px;"
+                "  padding: 4px 10px;"
+                "  font-family: 'Segoe UI';"
+                "  font-size: 11px;"
+                "}"
+                "QToolButton:hover { border: 1px solid %4; }")
+            .arg(kBgInset, kTextSecondary, kBorder, kAccentCyan));
+    tabBarRow->addWidget(panelsToggleBtn);
+
+    auto* workspaceSettingsBtn = new QToolButton(centerCol);
+    workspaceSettingsBtn->setIcon(themedIcon("preferences-system", QStyle::SP_FileDialogDetailedView));
+    workspaceSettingsBtn->setStyleSheet("QToolButton { background: transparent; border: none; }");
+    tabBarRow->addWidget(workspaceSettingsBtn);
+    centerLayout->addLayout(tabBarRow);
+
+    workspaceStack_ = new QStackedWidget(centerCol);
+    centerLayout->addWidget(workspaceStack_, 1);
+
+    // --- AI Home page (fully functional command center + chat backend) ---
+    {
+        auto* chatPage = new QWidget(workspaceStack_);
+        auto* chatLayout = new QVBoxLayout(chatPage);
+        chatLayout->setContentsMargins(0, 0, 0, 0);
+        chatLayout->setSpacing(8);
+
+        heroFrame_ = new QFrame(chatPage);
+        heroFrame_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+        heroFrame_->setStyleSheet(
             "QFrame {"
-            "  background-color: #10161f;"
-            "  border: 1px solid #1c3d52;"
-            "  border-radius: 8px;"
+            "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,"
+            "      stop:0 #081228, stop:0.45 #0b1630, stop:1 #15123a);"
+            "  border: 1.5px solid #00d8ff;"
+            "  border-radius: 14px;"
+            "}");
+        auto* heroLayout = new QVBoxLayout(heroFrame_);
+        heroLayout->setContentsMargins(12, 8, 12, 8);
+        heroLayout->setSpacing(6);
+
+        auto* heroTopRow = new QHBoxLayout();
+        heroTopRow->setSpacing(10);
+
+        auto* quoteCard = new QFrame(heroFrame_);
+        quoteCard->setFixedWidth(240);
+        quoteCard->setStyleSheet(
+            cardFrame(QColor(kAccentCyan)));
+        auto* quoteLayout = new QVBoxLayout(quoteCard);
+        quoteLayout->setContentsMargins(10, 5, 10, 5);
+        quoteLayout->setSpacing(2);
+        auto* timeLabel = new QLabel(QDateTime::currentDateTime().toString("hh:mm AP · ddd, MMM d, yyyy"), quoteCard);
+        timeLabel->setStyleSheet(QString("color: %1; font-family: 'Monospace'; font-size: 10px; font-weight: 700; border: none;")
+                                  .arg(kAccentCyan));
+        auto* quoteText = new QLabel("Big dreams require\nconsistent actions.", quoteCard);
+        quoteText->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none;")
+                                  .arg(kTextPrimary));
+        quoteLayout->addWidget(timeLabel);
+        quoteLayout->addWidget(quoteText);
+        heroTopRow->addWidget(quoteCard, 1, Qt::AlignTop);
+
+        heroTopRow->addStretch(2);
+
+        auto* modelsCard = new QFrame(heroFrame_);
+        modelsCard->setFixedWidth(240);
+        modelsCard->setStyleSheet(
+            cardFrame(QColor(kAccentPurple)));
+        auto* modelsLayout = new QVBoxLayout(modelsCard);
+        modelsLayout->setContentsMargins(10, 7, 10, 7);
+        modelsLayout->setSpacing(3);
+        auto* modelsTitle = new QLabel("LOCAL AI", modelsCard);
+        modelsTitle->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 700; border: none;")
+                                   .arg(kAccentCyan));
+        auto* modelsHint = new QLabel(ollama_enabled_ ? "Ollama enabled" : "Ollama disabled", modelsCard);
+        modelsHint->setStyleSheet(QString("color: %1; font-family: 'Monospace'; font-size: 10px; border: none;")
+                                  .arg(ollama_enabled_ ? kAccentGreen : kTextMuted));
+        modelsLayout->addWidget(modelsTitle);
+        modelsLayout->addWidget(modelsHint);
+        auto* modelLine = new QLabel("Local Ollama models", modelsCard);
+        modelLine->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; border: none;")
+                                 .arg(kTextSecondary));
+        modelsLayout->addWidget(modelLine);
+        heroTopRow->addWidget(modelsCard, 1, Qt::AlignTop);
+        heroLayout->addLayout(heroTopRow);
+
+        auto* heroCore = new QWidget(heroFrame_);
+        heroCore->setMaximumWidth(920);
+        auto* heroCenterRow = new QHBoxLayout(heroCore);
+        heroCenterRow->setContentsMargins(8, 0, 8, 0);
+        heroCenterRow->setSpacing(16);
+
+        auto* greetingColumn = new QVBoxLayout();
+        greetingColumn->setSpacing(4);
+        const int hour = QTime::currentTime().hour();
+        const QString greeting = (hour < 12) ? "Good morning" : (hour < 17) ? "Good afternoon" : "Good evening";
+        aiGreetingLabel_ = new QLabel(greeting + ". I'm online. What are we working on?", heroFrame_);
+        aiGreetingLabel_->setWordWrap(true);
+        // Wide enough that the headline stays on a single line instead of
+        // wrapping into a two-line block that eats the chat area below.
+        aiGreetingLabel_->setMinimumWidth(470);
+        aiGreetingLabel_->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 18px; font-weight: 800; border: none;")
+                                       .arg(kTextPrimary));
+        aiGreetingLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        greetingColumn->addWidget(aiGreetingLabel_);
+
+        auto* subGreeting = new QLabel("Your AI companion, developer workstation, and system controller — in one place.", heroFrame_);
+        subGreeting->setWordWrap(true);
+        subGreeting->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none;")
+                                   .arg(kTextSecondary));
+        greetingColumn->addWidget(subGreeting);
+
+        // The "Ask me anything..." prompt sits inside the greeting column so the
+        // hero needs one row less. A shorter hero means the chat transcript
+        // below keeps a usable height instead of being squashed flat.
+        auto* heroPrompt = new QPushButton(heroFrame_);
+        heroPrompt->setCursor(Qt::PointingHandCursor);
+        heroPrompt->setFixedHeight(34);
+        heroPrompt->setStyleSheet(
+            "QPushButton { background-color: rgba(5, 14, 27, 210); border: 1px solid #00d8ff; border-radius: 17px; text-align: left; }"
+            "QPushButton:hover { border: 1px solid #66efff; }");
+        auto* heroPromptLayout = new QHBoxLayout(heroPrompt);
+        heroPromptLayout->setContentsMargins(14, 4, 14, 4);
+        auto* heroPromptText = new QLabel("Ask me anything...", heroPrompt);
+        heroPromptText->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none;")
+                                      .arg(kTextMuted));
+        heroPromptLayout->addWidget(heroPromptText);
+        heroPromptLayout->addStretch();
+        auto* micHint = new QLabel("🎙", heroPrompt);
+        micHint->setStyleSheet("border: none; font-size: 13px;");
+        heroPromptLayout->addWidget(micHint);
+        greetingColumn->addWidget(heroPrompt);
+        greetingColumn->addStretch();
+        heroCenterRow->addLayout(greetingColumn, 1);
+
+        aiOrbFrame_ = new QFrame(heroFrame_);
+        aiOrbFrame_->setFixedSize(108, 108);
+        aiOrbFrame_->setStyleSheet(
+            "QFrame {"
+            "  background-color: rgba(8,22,40,220);"
+            "  border: 2px solid #00d8ff;"
+            "  border-radius: 54px;"
+            "}");
+        codebeat::dashboard::theme::applyNeonGlow(aiOrbFrame_, QColor("#00e5ff"), 22);
+        auto* orbLayout = new QVBoxLayout(aiOrbFrame_);
+        orbLayout->setContentsMargins(6, 6, 6, 6);
+        orbLayout->setSpacing(1);
+        auto* orbIcon = new QLabel(aiOrbFrame_);
+        orbIcon->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(40));
+        orbIcon->setAlignment(Qt::AlignCenter);
+        orbIcon->setStyleSheet("QLabel { background: transparent; border: none; }");
+        orbLayout->addWidget(orbIcon, 1);
+        auto* orbWordmark = new QLabel("CODEBEAT", aiOrbFrame_);
+        orbWordmark->setAlignment(Qt::AlignCenter);
+        orbWordmark->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 800; border: none;")
+                                   .arg(kTextPrimary));
+        orbLayout->addWidget(orbWordmark);
+        aiHomeStateLabel_ = new QLabel("READY", aiOrbFrame_);
+        aiHomeStateLabel_->setAlignment(Qt::AlignCenter);
+        aiHomeStateLabel_->setStyleSheet(QString("QLabel { color: %1; font-family: 'Monospace'; font-size: 9px; font-weight: 700; background: transparent; border: none; }")
+                                         .arg(kAccentCyan));
+        orbLayout->addWidget(aiHomeStateLabel_);
+        heroCenterRow->addWidget(aiOrbFrame_, 0, Qt::AlignVCenter);
+        heroLayout->addWidget(heroCore, 1, Qt::AlignHCenter);
+
+        auto* statusRow = new QHBoxLayout();
+        statusRow->setSpacing(8);
+        auto makeStatusChip = [&](const QString& title, QLabel*& valueOut) {
+            auto* chip = new QFrame(heroFrame_);
+            chip->setStyleSheet(QString("QFrame { background-color: %1; border: 1px solid %2; border-radius: 8px; }")
+                                    .arg(kBgInset, kBorder));
+            auto* chipLayout = new QVBoxLayout(chip);
+            chipLayout->setContentsMargins(10, 4, 10, 4);
+            chipLayout->setSpacing(0);
+            auto* t = new QLabel(title, chip);
+            t->setStyleSheet(mutedLabel());
+            valueOut = new QLabel("--", chip);
+            valueOut->setStyleSheet(QString("color: %1; font-family: 'Monospace'; font-size: 11px; font-weight: 700; border: none;")
+                                    .arg(kTextPrimary));
+            chipLayout->addWidget(t);
+            chipLayout->addWidget(valueOut);
+            statusRow->addWidget(chip);
+        };
+        makeStatusChip("Voice", aiVoiceStatusValue_);
+        makeStatusChip("AI Models", aiModelStatusValue_);
+        makeStatusChip("System", aiSystemStatusValue_);
+        heroLayout->addLayout(statusRow);
+
+        auto* heroActions = new QHBoxLayout();
+        heroActions->setSpacing(10);
+        auto makeHeroBtn = [&](const QString& text, const QString& style) {
+            auto* btn = new QPushButton(text, heroFrame_);
+            btn->setCursor(Qt::PointingHandCursor);
+            btn->setMinimumHeight(34);
+            btn->setStyleSheet(style);
+            heroActions->addWidget(btn);
+            return btn;
+        };
+
+        auto* talkBtn = makeHeroBtn(
+            "🎙 Talk to Codebeat",
+            QString("QPushButton { background-color: %1; color: #fff; border: none; border-radius: 8px; padding: 7px 12px; "
+                    "font-family: 'Segoe UI'; font-size: 12px; font-weight: 700; }"
+                    "QPushButton:hover { background-color: #19bde4; }")
+                .arg(kAccentCyan));
+        auto* terminalBtn = makeHeroBtn(
+            "Open Terminal",
+            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 7px 12px; "
+                    "font-family: 'Segoe UI'; font-size: 12px; }"
+                    "QPushButton:hover { border: 1px solid %4; }")
+                .arg(kBgInset, kTextPrimary, kBorder, kAccentCyan));
+        auto* codeBtn = makeHeroBtn(
+            "Start Coding",
+            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 7px 12px; "
+                    "font-family: 'Segoe UI'; font-size: 12px; }"
+                    "QPushButton:hover { border: 1px solid %4; }")
+                .arg(kBgInset, kTextPrimary, kBorder, kAccentPurple));
+        auto* snapshotBtn = makeHeroBtn(
+            "System Snapshot",
+            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 7px 12px; "
+                    "font-family: 'Segoe UI'; font-size: 12px; }"
+                    "QPushButton:hover { border: 1px solid %4; }")
+                .arg(kBgInset, kTextPrimary, kBorder, kAccentGreen));
+        heroLayout->addLayout(heroActions);
+
+
+        QObject::connect(talkBtn, &QPushButton::clicked, this, [this]() { startVoiceCapture(); });
+        QObject::connect(terminalBtn, &QPushButton::clicked, this, [this]() {
+            if (!focusEmbeddedTerminal()) {
+                runQuickAction("open terminal");
+            }
+        });
+        QObject::connect(codeBtn, &QPushButton::clicked, this,
+                         [this]() { runQuickAction("open vs code"); });
+QObject::connect(snapshotBtn, &QPushButton::clicked, this,
+                          [this]() { runQuickAction("status"); });
+
+        // The hero lives inside a scroll area: on a short window it keeps its
+        // natural height and scrolls instead of collapsing into overlapping
+        // labels, so the chat transcript below always keeps a usable size.
+        heroScroll_ = new QScrollArea(chatPage);
+        heroScroll_->setWidgetResizable(true);
+        heroScroll_->setFrameShape(QFrame::NoFrame);
+        heroScroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        heroScroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        heroScroll_->setMinimumHeight(150);
+        heroScroll_->setMaximumHeight(320);
+        heroScroll_->setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }");
+        heroScroll_->setWidget(heroFrame_);
+        chatLayout->addWidget(heroScroll_);
+
+        auto* searchRow = new QHBoxLayout();
+        searchRow->setSpacing(8);
+        chatSearchInput_ = new QLineEdit(chatPage);
+        chatSearchInput_->setPlaceholderText("Search conversation history...");
+        chatSearchInput_->setMinimumHeight(32);
+        chatSearchInput_->setStyleSheet(
+            QString("QLineEdit {"
+                    "  background-color: %1;"
+                    "  color: %2;"
+                    "  border: 1px solid %3;"
+                    "  border-radius: 8px;"
+                    "  padding: 4px 12px;"
+                    "  font-family: 'Segoe UI';"
+                    "  font-size: 12px;"
+                    "}"
+                    "QLineEdit:focus { border: 1px solid %4; }")
+                .arg(kBgInset, kTextPrimary, kBorder, kAccentCyan));
+        searchRow->addWidget(chatSearchInput_, 1);
+
+        auto* conciseBtn = new QPushButton("Concise", chatPage);
+        conciseBtn->setCursor(Qt::PointingHandCursor);
+        conciseBtn->setMinimumHeight(32);
+        conciseBtn->setStyleSheet(
+            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; "
+                    "padding: 4px 10px; font-family: 'Segoe UI'; font-size: 11px; }"
+                    "QPushButton:hover { border: 1px solid %4; }")
+                .arg(kBgInset, kTextSecondary, kBorder, kAccentCyan));
+        searchRow->addWidget(conciseBtn);
+
+        auto* detailedBtn = new QPushButton("Detailed", chatPage);
+        detailedBtn->setCursor(Qt::PointingHandCursor);
+        detailedBtn->setMinimumHeight(32);
+        detailedBtn->setStyleSheet(
+            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; "
+                    "padding: 4px 10px; font-family: 'Segoe UI'; font-size: 11px; }"
+                    "QPushButton:hover { border: 1px solid %4; }")
+                .arg(kBgInset, kTextSecondary, kBorder, kAccentPurple));
+        searchRow->addWidget(detailedBtn);
+        chatLayout->addLayout(searchRow);
+
+        QObject::connect(chatSearchInput_, &QLineEdit::textChanged, this,
+                         [this](const QString& q) { applyChatSearch(q); });
+        QObject::connect(conciseBtn, &QPushButton::clicked, this,
+                         [this]() { runQuickAction("mode concise"); });
+        QObject::connect(detailedBtn, &QPushButton::clicked, this,
+                         [this]() { runQuickAction("mode detailed"); });
+
+        auto* chatFrame = new QFrame(chatPage);
+        chatFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+        chatFrame->setStyleSheet(
+            "QFrame {"
+            "  background-color: #0a0e14;"
+            "  border: 1px solid #1a2332;"
+            "  border-radius: 16px;"
+            "}");
+        codebeat::dashboard::theme::applyNeonGlow(chatFrame, QColor("#00e5ff"), 14);
+        auto* chatFrameLayout = new QVBoxLayout(chatFrame);
+        chatFrameLayout->setContentsMargins(0, 0, 0, 0);
+        chatFrameLayout->setSpacing(0);
+
+        chatView_ = new QTextEdit(chatFrame);
+        chatView_->setReadOnly(true);
+        chatView_->setStyleSheet(
+            "QTextEdit {"
+            "  background-color: #0a0e14;"
+            "  color: #d4d4d8;"
+            "  border: none;"
+            "  font-family: 'Segoe UI', 'Calibri', 'Arial';"
+            "  font-size: 15px;"
+            "  line-height: 1.75;"
+            "  padding: 28px 32px;"
+            "  selection-background-color: #264f78;"
             "}"
-        );
-        auto* l = new QVBoxLayout(card);
-        l->setContentsMargins(10, 8, 10, 8);
-        l->setSpacing(2);
+            "QScrollBar:vertical { width: 6px; background-color: transparent; border-radius: 3px; margin: 8px 2px 8px 0px; }"
+            "QScrollBar::handle:vertical { background-color: #2a3548; border-radius: 3px; min-height: 40px; }"
+            "QScrollBar::handle:vertical:hover { background-color: #3a4a60; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }");
+        chatFrameLayout->addWidget(chatView_, 1);
 
-        auto* n = new QLabel(name, card);
-        n->setStyleSheet("color:#93a7b7; font-family:'Monospace'; font-size:10px; border:none;");
-        l->addWidget(n);
+        // Welcome screen
+        chatView_->append("<div style='text-align: center; padding: 60px 20px;'>");
+        chatView_->append("<h1 style='color: #00e5ff; font-size: 32px; font-weight: 800; margin-bottom: 8px;'>Codebeat</h1>");
+        chatView_->append("<p style='color: #8aa0b4; font-size: 14px; margin-bottom: 40px;'>Your personal AI workstation</p>");
+        chatView_->append("<p style='color: #e6edf3; font-size: 16px; margin-bottom: 30px;'>Good to see you. What are we working on today?</p>");
+        chatView_->append("<div style='display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; max-width: 600px; margin: 0 auto;'>");
+        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
+        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>💻</div>");
+        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>Write Code</div>");
+        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Help me implement a feature</div>");
+        chatView_->append("</div>");
+        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
+        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>🔍</div>");
+        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>Explore an Idea</div>");
+        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Help me plan a new app</div>");
+        chatView_->append("</div>");
+        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
+        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>🖥️</div>");
+        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>System Control</div>");
+        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Check my system status</div>");
+        chatView_->append("</div>");
+        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
+        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>📚</div>");
+        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>Learn Something</div>");
+        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Explain how things work</div>");
+        chatView_->append("</div>");
+        chatView_->append("</div>");
+        chatView_->append("</div>");
 
-        auto* v = new QLabel(value, card);
-        v->setStyleSheet("color:" + accent + "; font-family:'Monospace'; font-size:12px; font-weight:700; border:none;");
-        l->addWidget(v);
-        return card;
-    };
+        // Keep the transcript readable: the output area never shrinks below a
+        // usable size, and the composer row always stays visible below it.
+        chatView_->setMinimumHeight(120);
+        chatFrame->setMinimumHeight(190);
 
-    hud_layout->addWidget(makeStatCard("SYSTEM", "ONLINE", "#6bffb4"));
-    hud_layout->addWidget(makeStatCard("MODEL", "TINY-LOCAL", "#8ad8ff"));
-    hud_layout->addWidget(makeStatCard("AUTH", "ACTIVE", "#ff9cd0"));
+        // Auto-follow the tail: without this the transcript keeps its old
+        // scroll position while new lines are appended, so a reply to the
+        // user's question lands off-screen and looks like "no output".
+        QObject::connect(chatView_->verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int) {
+            if (chatView_ == nullptr) {
+                return;
+            }
+            auto* bar = chatView_->verticalScrollBar();
+            chatFollowTail_ = bar->value() >= bar->maximum() - 2;
+        });
+        QObject::connect(chatView_, &QTextEdit::textChanged, this, [this]() {
+            if (chatView_ == nullptr || !chatFollowTail_) {
+                return;
+            }
+            auto* bar = chatView_->verticalScrollBar();
+            if (bar != nullptr) {
+                bar->setValue(bar->maximum());
+            }
+        });
 
-    auto makeHudBtn = [hud_panel](const QString& txt) {
-        auto* b = new QPushButton(txt, hud_panel);
-        b->setFixedHeight(30);
-        b->setStyleSheet(
-            "QPushButton {"
-            "  background-color:#131b24;"
-            "  color:#d8f7ff;"
-            "  border:1px solid #28485f;"
-            "  border-radius:6px;"
-            "  font-family:'Segoe UI';"
-            "  font-size:10px;"
-            "  text-align:left;"
-            "  padding-left:10px;"
-            "}"
-            "QPushButton:hover { border:1px solid #00d8ff; background-color:#162435; }"
-        );
-        return b;
-    };
+auto* inputSection = new QFrame(chatFrame);
+        inputSection->setStyleSheet(QString("QFrame { background-color: #0a0f18; border-top: 1px solid %1; }")
+                                          .arg(kBorder));
+        auto* inputLayout = new QHBoxLayout(inputSection);
+        inputLayout->setContentsMargins(14, 10, 14, 10);
+        inputLayout->setSpacing(8);
 
-    auto setThemedIcon = [this](QPushButton* btn, const QString& themeName, QStyle::StandardPixmap fallback) {
-        QIcon icon = QIcon::fromTheme(themeName);
-        if (icon.isNull()) {
-            icon = style()->standardIcon(fallback);
+        input_ = new QTextEdit(inputSection);
+        input_->setPlaceholderText("Ask Codebeat anything... (Enter to send, Shift+Enter for newline)");
+        input_->setMinimumHeight(40);
+        input_->setMaximumHeight(120);
+        input_->setStyleSheet(
+            QString("QTextEdit {"
+                    "  background-color: #111826;"
+                    "  color: %1;"
+                    "  border: 1px solid %2;"
+                    "  border-radius: 10px;"
+                    "  padding: 8px 16px;"
+                    "  font-family: 'Segoe UI';"
+                    "  font-size: 14px;"
+                    "}"
+                    "QTextEdit:focus { border: 1px solid %3; }")
+                .arg(kTextPrimary, kBorder, kAccentCyan));
+        inputLayout->addWidget(input_, 1);
+
+        auto* voiceBtn = new QPushButton("🎙 VOICE", inputSection);
+        voiceBtn->setFixedWidth(100);
+        voiceBtn->setMinimumHeight(38);
+        voiceBtn->setStyleSheet(
+            "QPushButton { background-color: #0f7f54; color: #fff; border: 1px solid #34d399; border-radius: 10px; "
+            "font-family: 'Monospace'; font-weight: bold; font-size: 11px; padding: 0 10px; }"
+            "QPushButton:hover { background-color: #149b66; border-color: #6ee7b7; }");
+        inputLayout->addWidget(voiceBtn);
+
+        auto* recBtn = new QPushButton("\U0001F534 REC", inputSection);
+        recBtn->setFixedWidth(80);
+        recBtn->setMinimumHeight(38);
+        recBtn->setStyleSheet(
+            "QPushButton { background-color: #7f1d1d; color: #fff; border: 1px solid #f87171; border-radius: 10px; "
+            "font-family: 'Monospace'; font-weight: bold; font-size: 11px; padding: 0 10px; }"
+            "QPushButton:hover { background-color: #991b1b; border-color: #fca5a5; }");
+        inputLayout->addWidget(recBtn);
+        QObject::connect(recBtn, &QPushButton::clicked, this, [this, recBtn]() {
+            recBtn->setText("... REC");
+            recBtn->setEnabled(false);
+            QProcess* proc = new QProcess(this);
+            QObject::connect(proc, &QProcess::finished, this, [this, recBtn, proc](int, QProcess::ExitStatus) {
+                const QString out = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+                if (!out.isEmpty()) {
+                    input_->setPlainText(out);
+                }
+                recBtn->setText("\U0001F534 REC");
+                recBtn->setEnabled(true);
+                proc->deleteLater();
+            });
+            proc->start("/bin/bash", QStringList() << (QCoreApplication::applicationDirPath() + "/../voice_recognize.sh"));
+            if (!proc->waitForStarted(3000)) {
+                recBtn->setText("\U0001F534 REC");
+                recBtn->setEnabled(true);
+            }
+        });
+
+        auto* sendBtn = new QPushButton("▶ SEND", inputSection);
+        sendBtn->setFixedWidth(90);
+        sendBtn->setMinimumHeight(38);
+        sendBtn->setStyleSheet(
+            QString("QPushButton { background-color: %1; color: #fff; border: none; border-radius: 8px; "
+                    "font-family: 'Monospace'; font-weight: bold; font-size: 12px; }"
+                    "QPushButton:hover { background-color: %2; }")
+                .arg(kAccentCyan, "#19bde4"));
+        inputLayout->addWidget(sendBtn);
+
+        auto* chartsBtn = new QPushButton("📊", inputSection);
+        chartsBtn->setFixedWidth(38);
+        chartsBtn->setMinimumHeight(38);
+        chartsBtn->setToolTip("Charts");
+        chartsBtn->setStyleSheet(
+            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 10px; "
+                    "font-family: 'Segoe UI'; font-size: 14px; }"
+                    "QPushButton:hover { border: 1px solid %4; background-color: #1a2a3a; }")
+                .arg(kBgInset, kTextPrimary, kBorder, kAccentPurple));
+        inputLayout->addWidget(chartsBtn);
+
+        chatFrameLayout->addWidget(inputSection);
+        chatLayout->addWidget(chatFrame, 1);
+
+        QObject::connect(sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
+        input_->installEventFilter(this);
+        QObject::connect(voiceBtn, &QPushButton::clicked, this, [this]() { startVoiceCapture(); });
+        QObject::connect(chartsBtn, &QPushButton::clicked, this, [this]() {
+            workspaceTabBar_->setCurrentIndex(chartsTabIndex_);
+        });
+        QObject::connect(heroPrompt, &QPushButton::clicked, this, [this]() { input_->setFocus(); });
+
+        workspaceStack_->addWidget(chatPage);  // index 0
+    }
+
+    // --- Terminal page: mini chat preview + real terminal + files, matching the mockup ---
+    FilesPanel* terminalFilesPanel = nullptr;
+    {
+        auto* terminalPage = new QWidget(workspaceStack_);
+        auto* terminalLayout = new QHBoxLayout(terminalPage);
+        terminalLayout->setContentsMargins(0, 0, 0, 0);
+        terminalLayout->setSpacing(10);
+
+        auto* previewFrame = new QFrame(terminalPage);
+        previewFrame->setStyleSheet(cardFrame(QColor(kBorder)));
+        auto* previewLayout = new QVBoxLayout(previewFrame);
+        previewLayout->setContentsMargins(12, 10, 12, 10);
+        previewLayout->setSpacing(8);
+        auto* previewTitle = new QLabel("AI Chat", previewFrame);
+        previewTitle->setStyleSheet(panelTitleLabel());
+        previewLayout->addWidget(previewTitle);
+        for (const auto& line : {"Codebeat: Good morning! All systems nominal.", "You: show system status",
+                                  "Codebeat: Terminal is ready."}) {
+            auto* msg = new QLabel(line, previewFrame);
+            msg->setWordWrap(true);
+            msg->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; border: none;")
+                                    .arg(kTextSecondary));
+            previewLayout->addWidget(msg);
         }
-        btn->setIcon(icon);
+        previewLayout->addStretch();
+        terminalLayout->addWidget(previewFrame, 1);
+
+        terminalPanel_ = new TerminalPanel(terminalPage);
+        terminalLayout->addWidget(terminalPanel_, 2);
+        terminalFilesPanel = new FilesPanel(terminalPage);
+        terminalLayout->addWidget(terminalFilesPanel, 1);
+
+        terminalTabIndex_ = workspaceStack_->count();
+        workspaceStack_->addWidget(terminalPage);  // index 1
+    }
+
+    auto makeComingSoonPage = [&](const QString& text) {
+        auto* page = new QFrame(workspaceStack_);
+        page->setStyleSheet(cardFrame(QColor(kBorder)));
+        auto* pageLayout = new QVBoxLayout(page);
+        auto* label = new QLabel(text, page);
+        label->setAlignment(Qt::AlignCenter);
+        label->setStyleSheet(mutedLabel());
+        pageLayout->addWidget(label);
+        return page;
     };
 
-    auto makeSectionToggle = [hud_panel](const QString& title, bool expanded) {
-        auto* b = new QPushButton((expanded ? "v " : "> ") + title, hud_panel);
-        b->setCheckable(true);
-        b->setChecked(expanded);
-        b->setProperty("sectionTitle", title);
-        b->setFixedHeight(26);
-        b->setStyleSheet(
-            "QPushButton {"
-            "  background-color:#0f1722;"
-            "  color:#7ec7dd;"
-            "  border:1px solid #23445a;"
-            "  border-radius:6px;"
-            "  text-align:left;"
-            "  padding-left:8px;"
-            "  font-family:'Segoe UI';"
-            "  font-size:11px;"
-            "  font-weight:600;"
-            "}"
-            "QPushButton:hover { border:1px solid #00d8ff; }"
-        );
-        return b;
-    };
+    // --- Editor page: a real text editor fed by FilesPanel selections ---
+    editorPanel_ = new EditorPanel(workspaceStack_);
+    editorTabIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(editorPanel_);  // index 2
 
-    auto* quick_toggle = makeSectionToggle("Quick Control", true);
-    auto* quick_content = new QFrame(hud_panel);
-    quick_content->setStyleSheet("QFrame { border:none; background: transparent; }");
-    auto* quick_content_layout = new QVBoxLayout(quick_content);
-    quick_content_layout->setContentsMargins(0, 4, 0, 0);
-    quick_content_layout->setSpacing(6);
-
-    auto* cmd_open_chrome = makeHudBtn("open chrome");
-    auto* cmd_open_code = makeHudBtn("open vs code");
-    auto* cmd_search_cpp = makeHudBtn("search c++ qt tutorial");
-    auto* cmd_status = makeHudBtn("status");
-    setThemedIcon(cmd_open_chrome, "internet-web-browser", QStyle::SP_DriveNetIcon);
-    setThemedIcon(cmd_open_code, "applications-development", QStyle::SP_DesktopIcon);
-    setThemedIcon(cmd_search_cpp, "edit-find", QStyle::SP_FileDialogContentsView);
-    setThemedIcon(cmd_status, "dialog-information", QStyle::SP_MessageBoxInformation);
-
-    quick_content_layout->addWidget(cmd_open_chrome);
-    quick_content_layout->addWidget(cmd_open_code);
-    quick_content_layout->addWidget(cmd_search_cpp);
-    quick_content_layout->addWidget(cmd_status);
-
-    auto* voice_toggle = makeSectionToggle("Voice Access", false);
-    auto* voice_content = new QFrame(hud_panel);
-    voice_content->setStyleSheet("QFrame { border:none; background: transparent; }");
-    auto* voice_content_layout = new QVBoxLayout(voice_content);
-    voice_content_layout->setContentsMargins(0, 4, 0, 0);
-    voice_content_layout->setSpacing(6);
-    voice_content->setVisible(false);
-
-    auto* cmd_voice_identity = makeHudBtn("voice identity status");
-    auto* cmd_voice_audit_status = makeHudBtn("voice audit status");
-    auto* cmd_voice_audit_summary = makeHudBtn("audit summary");
-    auto* cmd_open_voice_log = makeHudBtn("open voice log");
-    auto* cmd_open_logs_folder = makeHudBtn("open logs folder");
-    auto* cmd_open_latest_export = makeHudBtn("open latest export");
-    auto* cmd_copy_latest_export = makeHudBtn("copy latest export path");
-    auto* cmd_list_exports = makeHudBtn("list exports");
-    auto* cmd_voice_audit_clear = makeHudBtn("clear voice log");
-    auto* cmd_voice_audit_export = makeHudBtn("export voice log");
-    auto* cmd_standby_on = makeHudBtn("voice standby on");
-    auto* cmd_standby_off = makeHudBtn("voice standby off");
-    auto* cmd_standby_status = makeHudBtn("standby status");
-    auto* cmd_interrupt = makeHudBtn("stop listening");
-    auto* cmd_enroll_owner = makeHudBtn("voice enroll owner");
-    auto* cmd_enroll_trusted = makeHudBtn("voice enroll trusted");
-    setThemedIcon(cmd_voice_identity, "preferences-desktop-user", QStyle::SP_DirHomeIcon);
-    setThemedIcon(cmd_voice_audit_status, "view-list-details", QStyle::SP_FileDialogDetailedView);
-    setThemedIcon(cmd_voice_audit_summary, "dialog-information", QStyle::SP_MessageBoxInformation);
-    setThemedIcon(cmd_open_voice_log, "text-x-log", QStyle::SP_FileIcon);
-    setThemedIcon(cmd_open_logs_folder, "folder-open", QStyle::SP_DirOpenIcon);
-    setThemedIcon(cmd_open_latest_export, "document-open-recent", QStyle::SP_DirOpenIcon);
-    setThemedIcon(cmd_copy_latest_export, "edit-copy", QStyle::SP_FileDialogNewFolder);
-    setThemedIcon(cmd_list_exports, "view-list-text", QStyle::SP_FileDialogListView);
-    setThemedIcon(cmd_voice_audit_clear, "edit-clear", QStyle::SP_DialogResetButton);
-    setThemedIcon(cmd_voice_audit_export, "document-save-as", QStyle::SP_DialogSaveButton);
-    setThemedIcon(cmd_standby_on, "media-playback-start", QStyle::SP_MediaPlay);
-    setThemedIcon(cmd_standby_off, "media-playback-stop", QStyle::SP_MediaStop);
-    setThemedIcon(cmd_standby_status, "dialog-information", QStyle::SP_MessageBoxInformation);
-    setThemedIcon(cmd_interrupt, "process-stop", QStyle::SP_MediaStop);
-    setThemedIcon(cmd_enroll_owner, "emblem-favorite", QStyle::SP_DialogApplyButton);
-    setThemedIcon(cmd_enroll_trusted, "emblem-ok", QStyle::SP_DialogYesButton);
-
-    voice_content_layout->addWidget(cmd_voice_identity);
-    voice_content_layout->addWidget(cmd_voice_audit_status);
-    voice_content_layout->addWidget(cmd_voice_audit_summary);
-    voice_content_layout->addWidget(cmd_open_voice_log);
-    voice_content_layout->addWidget(cmd_open_logs_folder);
-    voice_content_layout->addWidget(cmd_open_latest_export);
-    voice_content_layout->addWidget(cmd_copy_latest_export);
-    voice_content_layout->addWidget(cmd_list_exports);
-    voice_content_layout->addWidget(cmd_voice_audit_clear);
-    voice_content_layout->addWidget(cmd_voice_audit_export);
-    voice_content_layout->addWidget(cmd_standby_on);
-    voice_content_layout->addWidget(cmd_standby_off);
-    voice_content_layout->addWidget(cmd_standby_status);
-    voice_content_layout->addWidget(cmd_interrupt);
-    voice_content_layout->addWidget(cmd_enroll_owner);
-    voice_content_layout->addWidget(cmd_enroll_trusted);
-
-    auto* system_toggle = makeSectionToggle("System Info", false);
-    auto* system_content = new QFrame(hud_panel);
-    system_content->setStyleSheet("QFrame { border:none; background: transparent; }");
-    auto* system_content_layout = new QVBoxLayout(system_content);
-    system_content_layout->setContentsMargins(0, 4, 0, 0);
-    system_content_layout->setSpacing(6);
-    system_content->setVisible(false);
-
-    auto* cmd_battery = makeHudBtn("check battery");
-    auto* cmd_processes = makeHudBtn("show running processes");
-    auto* cmd_screenshot = makeHudBtn("take screenshot");
-    auto* cmd_refresh_app = makeHudBtn("refresh app");
-    setThemedIcon(cmd_battery, "battery-good", QStyle::SP_DriveHDIcon);
-    setThemedIcon(cmd_processes, "utilities-system-monitor", QStyle::SP_ComputerIcon);
-    setThemedIcon(cmd_screenshot, "camera-photo", QStyle::SP_DesktopIcon);
-    setThemedIcon(cmd_refresh_app, "view-refresh", QStyle::SP_BrowserReload);
-    system_content_layout->addWidget(cmd_battery);
-    system_content_layout->addWidget(cmd_processes);
-    system_content_layout->addWidget(cmd_screenshot);
-    system_content_layout->addWidget(cmd_refresh_app);
-
-    auto bindSection = [this](QPushButton* toggle, QFrame* content) {
-        QObject::connect(toggle, &QPushButton::clicked, this, [toggle, content](bool checked) {
-            content->setVisible(checked);
-            const QString title = toggle->property("sectionTitle").toString();
-            toggle->setText((checked ? "v " : "> ") + title);
+    auto wireFilesPanel = [this](FilesPanel* panel) {
+        QObject::connect(panel, &FilesPanel::fileOpenRequested, this, [this](const QString& path) {
+            editorPanel_->openFile(path);
+            workspaceTabBar_->setCurrentIndex(editorTabIndex_);
         });
     };
+    wireFilesPanel(terminalFilesPanel);
 
-    bindSection(quick_toggle, quick_content);
-    bindSection(voice_toggle, voice_content);
-    bindSection(system_toggle, system_content);
+    auto* filesTabPanel = new FilesPanel(workspaceStack_);
+    wireFilesPanel(filesTabPanel);
+    workspaceStack_->addWidget(filesTabPanel);  // index 3
 
-    hud_layout->addWidget(quick_toggle);
-    hud_layout->addWidget(quick_content);
-    hud_layout->addWidget(voice_toggle);
-    hud_layout->addWidget(voice_content);
-    hud_layout->addWidget(system_toggle);
-    hud_layout->addWidget(system_content);
-    hud_layout->addStretch();
+    monitorPanel_ = new MonitorPanel(workspaceStack_);
+    workspaceStack_->addWidget(monitorPanel_);  // index 4
 
-    auto* terminal_hint = new QLabel("Tip: type `what can you control` or try `I want to write some code` for natural-language control.", hud_panel);
-    terminal_hint->setWordWrap(true);
-    terminal_hint->setStyleSheet("color:#7a8b97; font-family:'Monospace'; font-size:10px; border:none;");
-    hud_layout->addWidget(terminal_hint);
+    workspaceStack_->addWidget(
+        makeComingSoonPage("Workflows are managed in the panel at the bottom of the Dashboard."));  // index 5
 
-    auto* right_panel = new QFrame(content_frame);
-    right_panel->setStyleSheet(
-        "QFrame {"
-        "  background-color: #07090d;"
-        "  border: 1px solid #13202b;"
-        "  border-radius: 10px;"
-        "}"
-    );
-    auto* right_layout = new QVBoxLayout(right_panel);
-    right_layout->setContentsMargins(8, 8, 8, 8);
-    right_layout->setSpacing(8);
+    browserPanel_ = new BrowserPanel(workspaceStack_);
+    browserTabIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(browserPanel_);  // index 6
+    QObject::connect(browserPanel_, &BrowserPanel::summarizeRequested, this,
+                      [this](const QString& title, const QString& pageText) {
+                          workspaceTabBar_->setCurrentIndex(0);  // Chat tab
+                          chatView_->append(
+                              QString("<span style='color: #ff6b9d; font-weight: bold;'>[Summarize]</span> %1")
+                                  .arg(title.toHtmlEscaped()));
+                          const QString prompt =
+                              QString("Summarize this webpage titled \"%1\" in a few sentences:\n\n%2")
+                                  .arg(title, pageText.left(6000));
+                          const QString summary = ollamaReply(prompt);
+                          chatView_->append(summary.isEmpty()
+                                                 ? "Codebeat: (enable Ollama with CODEBEAT_OLLAMA_ENABLED=1 to "
+                                                   "summarize pages)"
+                                                 : summary.toHtmlEscaped());
+                      });
 
-    // Chat view with enhanced styling
-    chatView_ = new QTextEdit(right_panel);
-    chatView_->setReadOnly(true);
-    chatView_->setPlaceholderText("Messages appear here...");
-    chatView_->setStyleSheet(
-        "QTextEdit {"
-        "  background-color: #0a0a0a;"
-        "  color: #d7f9ff;"
-        "  border: 1px solid #152736;"
-        "  font-family: 'Fira Code', 'Monospace';"
-        "  font-size: 12px;"
-        "  padding: 15px;"
-        "  margin: 0px;"
-        "  selection-background-color: #22445a;"
-        "  border-radius: 8px;"
-        "}"
-        "QTextEdit:focus { outline: none; }"
-        "QScrollBar:vertical { width: 8px; background-color: #121212; border-radius: 4px; }"
-        "QScrollBar::handle:vertical { background-color: #1d4f66; border-radius: 4px; }"
-    );
-    right_layout->addWidget(chatView_, 1);
+    // --- Charts page: displays stored charts in a grid ---
+    chartsPanel_ = new ChartsPanel(workspaceStack_);
+    chartsTabIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(chartsPanel_);  // index 7
+    {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        chartsPanel_->setChartDir(d.absoluteFilePath("data/charts"));
+    }
+    QObject::connect(chartsPanel_, &ChartsPanel::chartOpenRequested, this, [this](const QString& chartId) {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        QDir d(appDir);
+        d.cdUp();
+        const QString chartDir = d.absoluteFilePath("data/charts");
+        const QString htmlFile = chartDir + "/chart_" + chartId + ".html";
+        if (QFile::exists(htmlFile)) {
+            QProcess::startDetached("xdg-open", {htmlFile});
+        }
+    });
 
-    // Input section with gradient border
-    auto* input_section = new QFrame(right_panel);
-    input_section->setStyleSheet(
-        "QFrame {"
-        "  background-color: #050505;"
-        "  border-top: 1px solid #00d8ff;"
-        "  padding: 10px;"
-        "}"
-    );
-    
-    auto* input_layout = new QVBoxLayout(input_section);
-    input_layout->setContentsMargins(10, 10, 10, 10);
-    input_layout->setSpacing(8);
+    workspaceStack_->addWidget(makeComingSoonPage("Add a new tab — coming soon"));  // index 8
 
-    // Modern input field with icon placeholder
-    input_ = new QLineEdit(input_section);
-    input_->setPlaceholderText("🔮 Ask Codebeat...");
-    input_->setMinimumHeight(40);
-    input_->setStyleSheet(
-        "QLineEdit {"
-        "  background-color: #121212;"
-        "  color: #d8f7ff;"
-        "  border: 1px solid #1d4f66;"
-        "  border-radius: 8px;"
-        "  font-family: 'Segoe UI', 'Calibri';"
-        "  font-size: 13px;"
-        "  padding: 8px 15px;"
-        "  selection-background-color: #1d4f66;"
-        "}"
-        "QLineEdit:focus {"
-        "  border: 1px solid #00d8ff;"
-        "  background-color: #0d0d0d;"
-        "}"
-        "QLineEdit::placeholder { color: #5f6d74; }"
-    );
+    securityPage_ = new SecurityPage(workspaceStack_);
+    securityPageIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(securityPage_);  // index 7
 
-    auto* input_row = new QHBoxLayout();
-    input_row->addWidget(input_, 1);
+    logsPage_ = new LogsPage(workspaceStack_);
+    logsPageIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(logsPage_);  // index 8
 
-    auto* voiceBtn = new QPushButton("🎙 VOICE", input_section);
-    voiceBtn->setFixedWidth(110);
-    voiceBtn->setMinimumHeight(40);
-    voiceBtn->setStyleSheet(
-        "QPushButton {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #18a56f, stop:1 #0f7f54);"
-        "  color: #ffffff;"
-        "  border: none;"
-        "  border-radius: 8px;"
-        "  font-family: 'Monospace';"
-        "  font-weight: bold;"
-        "  font-size: 11px;"
-        "}"
-        "QPushButton:hover {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #20be80, stop:1 #149b66);"
-        "}"
-        "QPushButton:pressed {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0d6a46, stop:1 #0b5a3b);"
-        "}"
-    );
-    input_row->addWidget(voiceBtn);
-    voiceButton_ = voiceBtn;
+    settingsPage_ = new SettingsPage(workspaceStack_);
+    settingsPageIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(settingsPage_);  // index 9
 
-    // Modern send button with hover effects
-    auto* sendBtn = new QPushButton("▶ SEND", input_section);
-    sendBtn->setFixedWidth(100);
-    sendBtn->setMinimumHeight(40);
-    sendBtn->setStyleSheet(
-        "QPushButton {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-        "    stop:0 #00a8d0, stop:1 #006f8a);"
-        "  color: #ffffff;"
-        "  border: none;"
-        "  border-radius: 8px;"
-        "  font-family: 'Monospace';"
-        "  font-weight: bold;"
-        "  font-size: 12px;"
-        "  padding: 0px 20px;"
-        "}"
-        "QPushButton:hover {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-        "    stop:0 #19bde4, stop:1 #0085a6);"
-        "}"
-        "QPushButton:pressed {"
-        "  background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
-        "    stop:0 #007ea1, stop:1 #00566a);"
-        "}"
-    );
-    
-    input_row->addWidget(sendBtn);
-    input_layout->addLayout(input_row);
-
-    auto* voice_mode_row = new QHBoxLayout();
-    voice_mode_row->setContentsMargins(0, 0, 0, 0);
-    voice_mode_row->setSpacing(0);
-
-    auto* voice_mode_badge = new QLabel(input_section);
-    voice_mode_badge->setText("VOICE: READY");
-    voiceModeBadge_ = voice_mode_badge;
-    updateVoiceModeBadge();
-    voice_mode_row->addWidget(voice_mode_badge);
-
-    auto* auto_refresh_badge = new QLabel(input_section);
-    autoRefreshBadge_ = auto_refresh_badge;
-    updateAutoRefreshBadge();
-    voice_mode_row->addStretch();
-    voice_mode_row->addWidget(auto_refresh_badge);
-    input_layout->addLayout(voice_mode_row);
-
-    auto* heard_queue_row = new QHBoxLayout();
-    heard_queue_row->setContentsMargins(0, 0, 0, 0);
-    heard_queue_row->setSpacing(0);
-
-    auto* heard_queue_badge = new QLabel(input_section);
-    heard_queue_badge->setStyleSheet(
-        "QLabel {"
-        "  background-color: #10161f;"
-        "  color: #a8d8ff;"
-        "  border: 1px solid #2d4f66;"
-        "  border-radius: 7px;"
-        "  padding: 5px 8px;"
-        "  font-family: 'Monospace';"
-        "  font-size: 9px;"
-        "  font-weight: 600;"
-        "}"
-    );
-    heardQueueBadge_ = heard_queue_badge;
-    updateHeardQueueBadge();
-    heard_queue_row->addWidget(heard_queue_badge);
-    heard_queue_row->addStretch();
-    input_layout->addLayout(heard_queue_row);
-
-    // Quick action buttons
-    auto* quick_btns_layout = new QHBoxLayout();
-    quick_btns_layout->setSpacing(8);
-    
-    QStringList quick_actions = {
-        "Help", "Status", "Learn", "Voice IO", "Clear",
-        "Chrome", "VS Code", "Terminal"
-    };
-    auto btn_style = [](const QString& gradient_start, const QString& gradient_end) -> QString {
-        return QString(
-            "QPushButton {"
-            "  background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
-            "    stop:0 %1, stop:1 %2);"
-            "  color: #ffffff;"
-            "  border: 1px solid #1d4f66;"
-            "  border-radius: 6px;"
-            "  font-family: 'Segoe UI', 'Calibri';"
-            "  font-size: 10px;"
-            "  padding: 5px 12px;"
-            "}"
-            "QPushButton:hover { border: 1px solid #00d8ff; }"
-        ).arg(gradient_start, gradient_end);
-    };
-    
-    std::vector<std::pair<QString, QString>> colors = {
-        {"#111111", "#1a1a1a"},
-        {"#0f161a", "#1d4f66"},
-        {"#151515", "#2a2a2a"},
-        {"#141414", "#222222"},
-        {"#1a1117", "#2a1620"},
-        {"#0f1a15", "#145a3f"},
-        {"#10141f", "#1e3c78"},
-        {"#1a1a1a", "#404040"}
-    };
-    
-    std::vector<QPushButton*> quickButtons;
-    for (int i = 0; i < static_cast<int>(quick_actions.size()); ++i) {
-        auto* btn = new QPushButton(quick_actions[i], input_section);
-        btn->setFixedHeight(28);
-        btn->setStyleSheet(btn_style(colors[i].first, colors[i].second));
-        quick_btns_layout->addWidget(btn);
-        quickButtons.push_back(btn);
+    QObject::connect(workspaceTabBar_, &QTabBar::currentChanged, workspaceStack_,
+                      &QStackedWidget::setCurrentIndex);
+    QObject::connect(workspaceTabBar_, &QTabBar::currentChanged, this, [this](int index) {
+        if (index == chartsTabIndex_ && chartsPanel_ != nullptr) {
+            chartsPanel_->refreshCharts();
+        }
+    });
+    workspaceTabBar_->setCurrentIndex(0);  // Chat tab active by default — the app's main functional view
+    if (heroFrame_ != nullptr) {
+        heroFrame_->hide();
+        if (heroScroll_ != nullptr) heroScroll_->hide();
     }
 
-    if (quickButtons.size() >= 8) {
-        setThemedIcon(quickButtons[0], "help-browser", QStyle::SP_MessageBoxQuestion);
-        setThemedIcon(quickButtons[1], "dialog-information", QStyle::SP_MessageBoxInformation);
-        setThemedIcon(quickButtons[2], "applications-education", QStyle::SP_DialogHelpButton);
-        setThemedIcon(quickButtons[3], "audio-input-microphone", QStyle::SP_MediaVolume);
-        setThemedIcon(quickButtons[4], "edit-clear", QStyle::SP_DialogResetButton);
-        setThemedIcon(quickButtons[5], "internet-web-browser", QStyle::SP_DriveNetIcon);
-        setThemedIcon(quickButtons[6], "applications-development", QStyle::SP_DesktopIcon);
-        setThemedIcon(quickButtons[7], "utilities-terminal", QStyle::SP_ComputerIcon);
-    }
-    
-    quick_btns_layout->addStretch();
-    input_layout->addLayout(quick_btns_layout);
+    auto* quickActions = new QuickActionsPanel(centerCol);
+    auto* workflowsBottom = new WorkflowsPanel(centerCol);
+    auto* pluginsBottom = new PluginsPanel(centerCol);
+    auto* modelsBottom = new ModelsPanel(centerCol);
+    pluginsBottom->setPlugins(pluginCommandsSnapshot());
+    modelsBottom->setModels(aiModelEntries());
+    auto* bottomRow = new QHBoxLayout();
+    bottomRow->setSpacing(10);
+    bottomRow->addWidget(quickActions, 1);
+    bottomRow->addWidget(workflowsBottom, 1);
+    bottomRow->addWidget(pluginsBottom, 1);
+    bottomRow->addWidget(modelsBottom, 1);
+    centerLayout->addLayout(bottomRow);
 
-    right_layout->addWidget(input_section);
+    // Hiding the panels frees their whole height for the workspace, which is
+    // where the chat transcript lives.
+    QObject::connect(panelsToggleBtn, &QToolButton::toggled, this, [=](bool visible) {
+        quickActions->setVisible(visible);
+        workflowsBottom->setVisible(visible);
+        pluginsBottom->setVisible(visible);
+        modelsBottom->setVisible(visible);
+    });
 
-    content_layout->addWidget(hud_panel);
-    content_layout->addWidget(right_panel, 1);
-    main_layout->addWidget(content_frame, 1);
+    bodyLayout->addWidget(centerCol, 1);
+    rightRail_ = new RightRail(body);
+    bodyLayout->addWidget(rightRail_);
+
+    outer->addWidget(body, 1);
+
+    dashboardStatusBar_ = new DashboardStatusBar(central);
+    outer->addWidget(dashboardStatusBar_);
+    heardQueueBadge_ = dashboardStatusBar_->heardQueueLabel();
+    autoRefreshBadge_ = dashboardStatusBar_->autoRefreshLabel();
+    voiceModeBadge_ = titleBar_->voiceStatusLabel();
+
+    aiOrbPulseTimer_ = new QTimer(this);
+    aiOrbPulseTimer_->setInterval(120);
+    QObject::connect(aiOrbPulseTimer_, &QTimer::timeout, this, [this]() {
+        ++aiOrbPulseTick_;
+        updateAiHomeSurface();
+    });
+    aiOrbPulseTimer_->start();
 
     setCentralWidget(central);
     setWindowTitle("Codebeat • Neural Assistant");
-    setWindowIcon(QIcon());
-    resize(1200, 800);
+    resize(1536, 1024);
 
-    QObject::connect(sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
-    QObject::connect(input_, &QLineEdit::returnPressed, this, &MainWindow::onSend);
-    QObject::connect(cmd_open_chrome, &QPushButton::clicked, this, [this]() { runQuickAction("open chrome"); });
-    QObject::connect(cmd_open_code, &QPushButton::clicked, this, [this]() { runQuickAction("open vs code"); });
-    QObject::connect(cmd_search_cpp, &QPushButton::clicked, this, [this]() { runQuickAction("search c++ qt tutorial"); });
-    QObject::connect(cmd_status, &QPushButton::clicked, this, [this]() { runQuickAction("status"); });
-    QObject::connect(cmd_voice_identity, &QPushButton::clicked, this, [this]() { runQuickAction("voice identity status"); });
-    QObject::connect(cmd_voice_audit_status, &QPushButton::clicked, this, [this]() { runQuickAction("voice audit status"); });
-    QObject::connect(cmd_voice_audit_summary, &QPushButton::clicked, this, [this]() { runQuickAction("voice audit summary"); });
-    QObject::connect(cmd_open_voice_log, &QPushButton::clicked, this, [this]() { runQuickAction("open voice log"); });
-    QObject::connect(cmd_open_logs_folder, &QPushButton::clicked, this, [this]() { runQuickAction("open logs folder"); });
-    QObject::connect(cmd_open_latest_export, &QPushButton::clicked, this, [this]() { runQuickAction("open latest export"); });
-    QObject::connect(cmd_copy_latest_export, &QPushButton::clicked, this, [this]() { runQuickAction("copy latest export path"); });
-    QObject::connect(cmd_list_exports, &QPushButton::clicked, this, [this]() { runQuickAction("list exports"); });
-    QObject::connect(cmd_voice_audit_clear, &QPushButton::clicked, this, [this]() { runQuickAction("voice audit clear"); });
-    QObject::connect(cmd_voice_audit_export, &QPushButton::clicked, this, [this]() { runQuickAction("voice audit export"); });
-    QObject::connect(cmd_standby_on, &QPushButton::clicked, this, [this]() { runQuickAction("voice standby on"); });
-    QObject::connect(cmd_standby_off, &QPushButton::clicked, this, [this]() { runQuickAction("voice standby off"); });
-    QObject::connect(cmd_standby_status, &QPushButton::clicked, this, [this]() { runQuickAction("voice standby status"); });
-    QObject::connect(cmd_interrupt, &QPushButton::clicked, this, [this]() { runQuickAction("stop listening"); });
-    QObject::connect(cmd_enroll_owner, &QPushButton::clicked, this, [this]() { runQuickAction("voice enroll owner"); });
-    QObject::connect(cmd_enroll_trusted, &QPushButton::clicked, this, [this]() { runQuickAction("voice enroll trusted"); });
-    QObject::connect(cmd_battery, &QPushButton::clicked, this, [this]() { runQuickAction("check battery"); });
-    QObject::connect(cmd_processes, &QPushButton::clicked, this, [this]() { runQuickAction("show running processes"); });
-    QObject::connect(cmd_screenshot, &QPushButton::clicked, this, [this]() { runQuickAction("take screenshot"); });
-    QObject::connect(cmd_refresh_app, &QPushButton::clicked, this, [this]() { runQuickAction("refresh app"); });
-    QObject::connect(voiceBtn, &QPushButton::clicked, this, [this]() { startVoiceCapture(); });
-    QObject::connect(lockBtn, &QPushButton::clicked, this, [this]() { emit lockRequested(); });
+    QObject::connect(titleBar_->searchInput(), &QLineEdit::returnPressed, this, [this]() {
+        const auto text = titleBar_->searchInput()->text().trimmed();
+        if (text.isEmpty()) {
+            return;
+        }
+        input_->setPlainText(text);
+        onSend();
+        titleBar_->searchInput()->clear();
+    });
+    QObject::connect(titleBar_->voicePlayButton(), &QPushButton::clicked, this,
+                      [this]() { startVoiceCapture(); });
+    QObject::connect(voiceButton_, &QPushButton::clicked, this, [this]() { startVoiceCapture(); });
+    QObject::connect(titleBar_, &TitleBar::minimizeClicked, this, [this]() { showMinimized(); });
+    QObject::connect(titleBar_, &TitleBar::maximizeRestoreClicked, this, [this]() {
+        if (isMaximized()) {
+            showNormal();
+        } else {
+            showMaximized();
+        }
+    });
+    QObject::connect(titleBar_, &TitleBar::closeClicked, this, [this]() { close(); });
+    QObject::connect(titleBar_, &TitleBar::lockRequested, this, [this]() { emit lockRequested(); });
 
-    if (quickButtons.size() >= 8) {
-        QObject::connect(quickButtons[0], &QPushButton::clicked, this, [this]() { runQuickAction("help"); });
-        QObject::connect(quickButtons[1], &QPushButton::clicked, this, [this]() { runQuickAction("status"); });
-        QObject::connect(quickButtons[2], &QPushButton::clicked, this, [this]() { runQuickAction("how can i learn faster?"); });
-        QObject::connect(quickButtons[3], &QPushButton::clicked, this, [this]() { runQuickAction("voice status"); });
-        QObject::connect(quickButtons[4], &QPushButton::clicked, this, [this]() { runQuickAction("clear"); });
-        QObject::connect(quickButtons[5], &QPushButton::clicked, this, [this]() { runQuickAction("open chrome"); });
-        QObject::connect(quickButtons[6], &QPushButton::clicked, this, [this]() { runQuickAction("open vs code"); });
-        QObject::connect(quickButtons[7], &QPushButton::clicked, this, [this]() { runQuickAction("open terminal"); });
+QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
+        chatView_->clear();
+        chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ NEW CHAT]</span>");
+        chatView_->append("<span style='color: #00ffff;'>New conversation started. What would you like to work on?</span>");
+        if (heroFrame_ != nullptr) {
+            heroFrame_->hide();
+        if (heroScroll_ != nullptr) heroScroll_->hide();
+            if (heroScroll_ != nullptr) heroScroll_->hide();
+        }
+        workspaceTabBar_->setCurrentIndex(0);
+        saveChat();
+    });
+
+    QObject::connect(navSidebar_, &NavSidebar::conversationSelected, this, [this](const QString& group) {
+        loadChat();
+        if (heroFrame_ != nullptr) {
+            heroFrame_->hide();
+        if (heroScroll_ != nullptr) heroScroll_->hide();
+            if (heroScroll_ != nullptr) heroScroll_->hide();
+        }
+        workspaceTabBar_->setCurrentIndex(0);
+    });
+
+    QObject::connect(navSidebar_, &NavSidebar::navItemSelected, this, [this](const QString& id) {
+        static const QMap<QString, int> tabForNav = {
+            {"dashboard", 0}, {"chat", 0}, {"terminal", 1}, {"files", 3}, {"monitor", 4},
+            {"workflows", 5}, {"automation", 5}, {"plugins", 0}, {"models", 0}, {"charts", 7},
+        };
+        if (tabForNav.contains(id)) {
+            workspaceTabBar_->setCurrentIndex(tabForNav.value(id));
+            if (id == "terminal") {
+                // Put the caret in the shell so the user can type right away.
+                focusEmbeddedTerminal();
+            }
+            if (id == "chat" && heroFrame_ != nullptr) {
+                heroFrame_->hide();
+        if (heroScroll_ != nullptr) heroScroll_->hide();
+            if (heroScroll_ != nullptr) heroScroll_->hide();
+            } else if (id == "dashboard" && heroFrame_ != nullptr) {
+                heroFrame_->show();
+            if (heroScroll_ != nullptr) heroScroll_->show();
+            }
+            return;
+        }
+        if (id == "security") {
+            securityPage_->setSummary(safetySummary());
+            workspaceStack_->setCurrentIndex(securityPageIndex_);
+        } else if (id == "charts") {
+            workspaceTabBar_->setCurrentIndex(chartsTabIndex_);
+        } else if (id == "logs") {
+            logsPage_->setLogText(voiceAuditLogTail());
+            workspaceStack_->setCurrentIndex(logsPageIndex_);
+        } else if (id == "settings") {
+            settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+            settingsPage_->setConfigSummary(ollamaStatus());
+            workspaceStack_->setCurrentIndex(settingsPageIndex_);
+        } else if (id == "memory") {
+            rightRail_->scrollToMemory();
+        } else if (id == "notifications") {
+            rightRail_->scrollToNotifications();
+        }
+    });
+
+    QObject::connect(quickActions, &QuickActionsPanel::quickActionTriggered, this,
+                      [this](const QString& command) {
+                          pushNotification("Quick action: " + command);
+                          runQuickAction(command);
+                      });
+    QObject::connect(quickActions, &QuickActionsPanel::voiceCommandRequested, this,
+                      [this]() { startVoiceCapture(); });
+    QObject::connect(quickActions, &QuickActionsPanel::runCommandRequested, this,
+                      [this]() { titleBar_->searchInput()->setFocus(); });
+
+    QObject::connect(workflowsBottom, &WorkflowsPanel::workflowTriggered, this, [this](const QString& id) {
+        static const QMap<QString, QString> workflowLabels = {
+            {"start_coding", "Start Coding Session"}, {"daily_check", "Daily System Check"},
+            {"security_scan", "Security Scan"}, {"backup_workspace", "Backup Workspace"},
+        };
+        pushNotification("Workflow ran: " + workflowLabels.value(id, id));
+        if (id == "start_coding") {
+            runQuickAction("open vs code");
+            runQuickAction("open chrome");
+            runQuickAction("open terminal");
+        } else if (id == "daily_check") {
+            runQuickAction("check battery");
+            runQuickAction("show running processes");
+            runQuickAction("status");
+        } else if (id == "security_scan") {
+            chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[Security Scan]</span>");
+            chatView_->append(safetySummary().toHtmlEscaped());
+        } else if (id == "backup_workspace") {
+            const QString appDir = QCoreApplication::applicationDirPath();
+            QDir root(appDir);
+            root.cdUp();
+            const QString stamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+            const QString backupDir = root.absoluteFilePath("data/backups/" + stamp);
+            QDir().mkpath(backupDir);
+            int copied = 0;
+            for (const QString& rel : {"data/processed/reminders.json", "data/raw/plugins/commands.json", ".env"}) {
+                const QString src = root.absoluteFilePath(rel);
+                if (QFile::exists(src)) {
+                    QFile::copy(src, backupDir + "/" + QFileInfo(rel).fileName());
+                    ++copied;
+                }
+            }
+            chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[Backup Workspace]</span>");
+            chatView_->append(QString("Copied %1 file(s) to %2").arg(copied).arg(backupDir).toHtmlEscaped());
+        }
+    });
+
+    QObject::connect(pluginsBottom, &PluginsPanel::pluginTriggered, this,
+                      [this](const QString& trigger) {
+                          pushNotification("Plugin ran: " + trigger);
+                          runQuickAction(trigger);
+                      });
+
+    QObject::connect(rightRail_, &RightRail::addMemoryRequested, this, [this]() {
+        titleBar_->searchInput()->setText("learn: ");
+        titleBar_->searchInput()->setFocus();
+    });
+    QObject::connect(rightRail_, &RightRail::markNotificationsReadRequested, this, [this]() {
+        markNotificationsRead();
+        rightRail_->setNotifications(recentNotifications());
+    });
+
+    QObject::connect(titleBar_, &TitleBar::bellClicked, this, [this]() {
+        navSidebar_->setActiveItem("notifications");
+        rightRail_->scrollToNotifications();
+    });
+    QObject::connect(titleBar_, &TitleBar::insightsClicked, this, [this]() { runQuickAction("ollama status"); });
+    QObject::connect(titleBar_, &TitleBar::settingsClicked, this, [this]() {
+        navSidebar_->setActiveItem("settings");
+        settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+        settingsPage_->setConfigSummary(ollamaStatus());
+        workspaceStack_->setCurrentIndex(settingsPageIndex_);
+    });
+    // The small gear next to the workspace tab strip was never connected to
+    // anything — dead button. Same destination as the title bar's gear.
+    QObject::connect(workspaceSettingsBtn, &QToolButton::clicked, this, [this]() {
+        navSidebar_->setActiveItem("settings");
+        settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+        settingsPage_->setConfigSummary(ollamaStatus());
+        workspaceStack_->setCurrentIndex(settingsPageIndex_);
+    });
+
+    QObject::connect(logsPage_, &LogsPage::refreshRequested, this,
+                      [this]() { logsPage_->setLogText(voiceAuditLogTail()); });
+    QObject::connect(settingsPage_, &SettingsPage::autoRefreshToggled, this,
+                      [this](bool checked) { runQuickAction(checked ? "refresh auto on" : "refresh auto off"); });
+    QObject::connect(settingsPage_, &SettingsPage::standbyListeningToggled, this, [this](bool checked) {
+        runQuickAction(checked ? "voice standby on" : "voice standby off");
+    });
+
+    // Real system stats: poll every 2s and push into every widget that
+    // renders them (stat strip, right rail, status bar, monitor tab).
+    systemStats_ = new SystemStats(this);
+    statsTimer_ = new QTimer(this);
+    statsTimer_->setInterval(2000);
+    QObject::connect(statsTimer_, &QTimer::timeout, this, &MainWindow::refreshDashboardData);
+    refreshDashboardData();
+    statsTimer_->start();
+
+    // Continuous awareness: quietly check every few minutes for things
+    // worth proactively mentioning (VS Code left open a long time, low
+    // battery) instead of only ever responding when spoken to.
+    ambientTimer_ = new QTimer(this);
+    ambientTimer_->setInterval(5 * 60 * 1000);
+    QObject::connect(ambientTimer_, &QTimer::timeout, this, &MainWindow::checkAmbientAwareness);
+    ambientTimer_->start();
+    logActivity("Opened Codebeat dashboard");
+
+    updateVoiceModeBadge();
+    updateHeardQueueBadge();
+    updateAutoRefreshBadge();
+    updateAiHomeSurface();
+
+    chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ CODEBEAT COMMAND CENTER]</span>");
+    chatView_->append("<span style='color: #00ffff;'>Online and ready. Voice, models, and system controls are active.</span>");
+    chatView_->append(
+        "<span style='color: #8b3dff;'>Try: open terminal, open vs code, voice standby on, ollama status, "
+        "system status, or use 🎙 Talk to Codebeat.</span>");
+    chatView_->append("");
+    pushNotification("Codebeat initialized and ready");
+}
+
+void MainWindow::refreshDashboardData() {
+    const auto snap = systemStats_->sample();
+if (statStrip_ != nullptr) {
+        statStrip_->updateStats(snap);
+    }
+    rightRail_->updateSystemStats(snap);
+    dashboardStatusBar_->updateStats(snap);
+    monitorPanel_->updateStats(snap);
+
+    rightRail_->setTasks(reminderSummaries());
+    rightRail_->setMemoryFacts(recentLearnedFacts());
+    rightRail_->setNotifications(recentNotifications());
+    updateAiHomeSurface();
+}
+
+void MainWindow::checkAmbientAwareness() {
+    if (chatView_ == nullptr) {
+        return;
     }
 
-    // Welcome with styled text
-    chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ CODEBEAT]</span>");
-    chatView_->append("<span style='color: #00ffff;'>System initialized and live. Good to see you.</span>");
-    chatView_->append("<span style='color: #8b3dff;'>Try: I want to write some code, create folder project-notes, open chrome, voice status, refresh auto on, or use 🎙 VOICE.</span>");
-    chatView_->append("");
+    // VS Code left open a long time — nudge to save/commit (once per session).
+    if (!ambientVsCodeNagged_) {
+        QProcess proc;
+        proc.start("bash", {"-lc", "ps -eo etimes,comm | grep -w code | awk '{print $1}' | sort -rn | head -1"});
+        if (proc.waitForFinished(4000)) {
+            const auto out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+            bool ok = false;
+            const qint64 elapsedSecs = out.toLongLong(&ok);
+            if (ok && elapsedSecs >= 4 * 3600) {
+                ambientVsCodeNagged_ = true;
+                chatView_->append(QString("<span style='color: #ff6b9d; font-weight: bold;'>[Codebeat]</span> "
+                                           "VS Code has been open for %1 hours. Want me to run `code status` "
+                                           "or commit your work?")
+                                       .arg(elapsedSecs / 3600));
+                pushNotification(QString("VS Code open %1h — consider committing").arg(elapsedSecs / 3600));
+            }
+        }
+    }
+
+    // Low battery — warn once per session while discharging.
+    if (!ambientLowBatteryNagged_) {
+        QProcess proc;
+        proc.start("bash", {"-lc",
+                             "upower -i $(upower -e | grep BAT | head -1) 2>/dev/null | "
+                             "grep -E 'state|percentage'"});
+        if (proc.waitForFinished(4000)) {
+            const auto out = QString::fromUtf8(proc.readAllStandardOutput());
+            const bool discharging = out.contains("discharging", Qt::CaseInsensitive);
+            const auto pctMatch = QRegularExpression(R"((\d+)%)").match(out);
+            if (discharging && pctMatch.hasMatch() && pctMatch.captured(1).toInt() <= 15) {
+                ambientLowBatteryNagged_ = true;
+                chatView_->append(QString("<span style='color: #ff6b9d; font-weight: bold;'>[Codebeat]</span> "
+                                           "Battery is at %1%% and dropping — might want to plug in.")
+                                       .arg(pctMatch.captured(1)));
+                pushNotification(QString("Battery at %1%% — plug in soon").arg(pctMatch.captured(1)));
+            }
+        }
+    }
+}
+
+QJsonArray MainWindow::pluginCommandsSnapshot() {
+    ensurePluginCommandsLoaded();
+    return plugin_commands_;
+}
+
+QStringList MainWindow::recentLearnedFacts(int max) {
+    ensureKnowledgeLoaded();
+    QStringList out;
+    const int start = std::max(0, static_cast<int>(knowledge_corpus_.size()) - max);
+    for (int i = static_cast<int>(knowledge_corpus_.size()) - 1; i >= start; --i) {
+        out.push_back(knowledge_corpus_[static_cast<std::size_t>(i)]);
+    }
+    return out;
+}
+
+QStringList MainWindow::recentConversation(int max) const {
+    QStringList out;
+    for (const auto& line : memory_.recent(static_cast<std::size_t>(std::max(0, max)))) {
+        out.push_back(QString::fromStdString(line));
+    }
+    return out;
+}
+
+QStringList MainWindow::reminderSummaries() const {
+    QStringList out;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    for (const auto& reminder : reminders_) {
+        const qint64 delta = reminder.due_epoch_secs - now;
+        QString when;
+        if (reminder.notified) {
+            when = "Done";
+        } else if (delta <= 0) {
+            when = "Overdue";
+        } else if (delta < 3600) {
+            when = QString("in %1m").arg(std::max<qint64>(1, delta / 60));
+        } else if (delta < 86400) {
+            when = QString("in %1h").arg(delta / 3600);
+        } else {
+            when = QDateTime::fromSecsSinceEpoch(reminder.due_epoch_secs).toString("MMM d, h:mm AP");
+        }
+        out.push_back(reminder.text + "\t" + when);
+    }
+    return out;
+}
+
+QStringList MainWindow::recentHeardCommands(int max) const {
+    QStringList out;
+    const int start = std::max(heardQueueReadMark_, static_cast<int>(heard_queue_.size()) - max);
+    for (int i = heard_queue_.size() - 1; i >= start; --i) {
+        out.push_back(heard_queue_.at(i));
+    }
+    return out;
+}
+
+void MainWindow::pushNotification(const QString& text) {
+    notifications_.push_back(QDateTime::currentDateTime().toString("HH:mm") + "  " + text);
+    while (notifications_.size() > 30) {
+        notifications_.pop_front();
+        if (notificationsReadMark_ > 0) {
+            --notificationsReadMark_;
+        }
+    }
+    if (navSidebar_ != nullptr) {
+        const int unread = static_cast<int>(notifications_.size()) - notificationsReadMark_;
+        navSidebar_->setBadge("notifications", unread > 0 ? QString::number(unread) : QString());
+    }
+    if (rightRail_ != nullptr) {
+        rightRail_->setNotifications(recentNotifications());
+    }
+}
+
+QStringList MainWindow::recentNotifications(int max) const {
+    QStringList out;
+    const int start = std::max(0, static_cast<int>(notifications_.size()) - max);
+    for (int i = notifications_.size() - 1; i >= start; --i) {
+        out.push_back(notifications_.at(i));
+    }
+    return out;
+}
+
+void MainWindow::markNotificationsRead() {
+    heardQueueReadMark_ = heard_queue_.size();
+    notificationsReadMark_ = notifications_.size();
+    if (navSidebar_ != nullptr) {
+        navSidebar_->setBadge("notifications", QString());
+    }
+}
+
+QString MainWindow::safetySummary() {
+    return loadSafetyPolicy();
+}
+
+QString MainWindow::voiceAuditLogTail(int maxLines) const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir root(appDir);
+    root.cdUp();
+    const QString logPath = root.absoluteFilePath("data/logs/voice_commands.log");
+
+    QFile f(logPath);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return "No voice audit log yet — it's created the first time you issue a voice command.";
+    }
+
+    QStringList lines;
+    QTextStream in(&f);
+    while (!in.atEnd()) {
+        lines.push_back(in.readLine());
+    }
+    const int start = std::max(0, static_cast<int>(lines.size()) - maxLines);
+    return lines.mid(start).join("\n");
+}
+
+QList<codebeat::ai::ModelRouter::ModelEntry> MainWindow::aiModelEntries() const {
+    return model_router_.modelEntries();
+}
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == input_ && event->type() == QEvent::KeyPress) {
+        auto* keyEvent = static_cast<QKeyEvent*>(event);
+        if (keyEvent->key() == Qt::Key_Return && !(keyEvent->modifiers() & Qt::ShiftModifier)) {
+            onSend();
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
 }
 
 void MainWindow::onSend() {
-    const auto text = input_->text().trimmed();
+    const auto text = input_->toPlainText().trimmed();
     if (text.isEmpty()) {
         return;
     }
@@ -2913,30 +5303,244 @@ void MainWindow::onSend() {
     }
 
     ++interaction_count_;
-    QString response = "[processing] ";
-    QString response_color = "#00ffff";
-    
-    if (text.toLower().contains("analyze")) {
-        response = "🧠 Analysis mode: Send code or text for intelligent analysis.";
-        response_color = "#ff6b9d";
-    } else if (text.toLower().contains("clear")) {
-        chatView_->clear();
+
+    // Exact-match only (not .contains()): a substring match here would hijack
+    // any normal sentence that happens to contain "analyze"/"clear" — e.g.
+    // "can you analyze this" or "is the path clear?" — before it ever reaches
+    // the real AI reply below.
+    if (text.trimmed().toLower() == "analyze") {
+        chatView_->append(
+            QString("<span style='color: #ff6b9d; font-weight: bold;'>Codebeat:</span> %1")
+                .arg("🧠 Analysis mode: Send code or text for intelligent analysis."));
+        memory_.push("assistant: " + QString("🧠 Analysis mode: Send code or text for intelligent analysis.").toStdString());
+        last_user_message_ = text;
+        speakText("Analysis mode: Send code or text for intelligent analysis.");
         input_->clear();
         input_->setFocus();
         return;
-    } else {
-        response = generateAssistantReply(text);
-        response_color = "#8b3dff";
     }
 
-    chatView_->append(QString("<span style='color: %1; font-weight: bold;'>Codebeat:</span> %2")
-                      .arg(response_color, response));
+    const auto lowerText = text.trimmed().toLower();
+if (lowerText == "clear" || lowerText == "clear chat" || lowerText == "clear screen") {
+        chatView_->clear();
+        input_->clear();
+        focusChatInput();
+        saveChat();
+        return;
+    }
+
+    if (ollama_watcher_.isRunning()) {
+        ollama_watcher_.waitForFinished();
+    }
+
+    pending_ollama_prompt_ = text;
+
+    ollama_watcher_.setFuture(
+        QtConcurrent::run([this, text]() -> QString { return generateAssistantReply(text); }));
+    QObject::connect(&ollama_watcher_, &QFutureWatcher<QString>::finished, this,
+                     &MainWindow::onOllamaReplyReady, Qt::UniqueConnection);
+
+    input_->clear();
+    focusChatInput();
+    saveChat();
+}
+
+void MainWindow::onOllamaReplyReady() {
+    if (!ollama_watcher_.isFinished()) {
+        return;
+    }
+
+    disconnect(&ollama_watcher_, &QFutureWatcher<QString>::finished, this,
+               &MainWindow::onOllamaReplyReady);
+
+    const auto text = pending_ollama_prompt_;
+    pending_ollama_prompt_.clear();
+    QString response = ollama_watcher_.result();
+    if (response.isEmpty() && !streaming_response_.isEmpty()) {
+        response = streaming_response_;
+    }
+    streaming_response_.clear();
+
+    if (text.toLower().contains("analyze") && response == "[processing]") {
+        response = "Analysis mode: Send code or text for intelligent analysis.";
+    } else {
+        const auto loweredInput = text.trimmed().toLower();
+        const bool reminderContext =
+            loweredInput.contains("remind") || loweredInput.contains("reminder");
+        if (!reminderContext) {
+            if (const auto nudge = dueReminderNudge(); !nudge.isEmpty()) {
+                response += "\n\n" + nudge;
+            }
+        }
+    }
+
+    if (response.trimmed().isEmpty()) {
+        response = "I’m here and ready. Ask me anything or give me a task to handle.";
+    }
+
+    if (chatView_ != nullptr) {
+        if (!assistant_reply_rendered_) {
+            chatView_->append(QString("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> %1")
+                                 .arg(response.toHtmlEscaped()));
+        }
+    }
+    assistant_reply_rendered_ = false;
+
     memory_.push("assistant: " + response.toStdString());
     last_user_message_ = text;
     speakText(response);
-    input_->clear();
-    input_->setFocus();
+    checkReminders();
+    focusChatInput();
+    saveChat();
 }
+
+void MainWindow::loadReminders() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString path = d.absoluteFilePath("data/processed/reminders.json");
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return;
+    }
+
+    const auto raw = f.readAll();
+    f.close();
+
+    const auto doc = QJsonDocument::fromJson(raw);
+    if (!doc.isArray()) {
+        return;
+    }
+
+    reminders_.clear();
+    const auto arr = doc.array();
+    for (const auto& v : arr) {
+        const auto obj = v.toObject();
+        Reminder r;
+        r.text = obj.value("text").toString();
+        r.due_epoch_secs = obj.value("due").toInteger();
+        r.notified = obj.value("notified").toBool(false);
+        if (!r.text.isEmpty() && r.due_epoch_secs > 0) {
+            reminders_.push_back(r);
+        }
+    }
+}
+
+void MainWindow::saveReminders() const {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString path = d.absoluteFilePath("data/processed/reminders.json");
+    QDir().mkpath(d.absoluteFilePath("data/processed"));
+
+    QJsonArray arr;
+    for (const auto& r : reminders_) {
+        arr.append(QJsonObject{
+            {"text", r.text},
+            {"due", r.due_epoch_secs},
+            {"notified", r.notified}
+        });
+    }
+
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+        f.close();
+    }
+}
+
+void MainWindow::loadChat() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString path = d.absoluteFilePath("data/processed/chat_history.html");
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return;
+    }
+
+    const auto html = f.readAll();
+    f.close();
+
+    if (!html.isEmpty() && chatView_ != nullptr) {
+        chatView_->setHtml(html);
+    }
+}
+
+void MainWindow::saveChat() const {
+    if (chatView_ == nullptr) {
+        return;
+    }
+
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QDir d(appDir);
+    d.cdUp();
+    const QString path = d.absoluteFilePath("data/processed/chat_history.html");
+    QDir().mkpath(d.absoluteFilePath("data/processed"));
+
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        f.write(chatView_->toHtml().toUtf8());
+        f.close();
+    }
+}
+
+void MainWindow::checkReminders() {
+    if (reminders_.empty()) {
+        return;
+    }
+
+    const auto now = QDateTime::currentDateTime().toSecsSinceEpoch();
+    QStringList dueNow;
+    bool changed = false;
+
+    for (auto& r : reminders_) {
+        if (!r.notified && now >= r.due_epoch_secs) {
+            dueNow.append(r.text);
+            r.notified = true;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        saveReminders();
+    }
+
+    if (!dueNow.isEmpty()) {
+        const auto nudge = dueNow.join("\n");
+        if (chatView_ != nullptr) {
+            chatView_->append("<span style='color:#ffd36e; font-weight: bold;'>🔔 Reminder:</span> " + nudge);
+        }
+        speakText("Reminder: " + nudge);
+    }
+}
+
+QString MainWindow::dueReminderNudge() const {
+    if (reminders_.empty()) {
+        return {};
+    }
+
+    const auto now = QDateTime::currentDateTime().toSecsSinceEpoch();
+    QStringList upcoming;
+    for (const auto& r : reminders_) {
+        if (!r.notified && now < r.due_epoch_secs) {
+            const auto dt = QDateTime::fromSecsSinceEpoch(r.due_epoch_secs);
+            upcoming.append(r.text + " (" + dt.toString("yyyy-MM-dd hh:mm") + ")");
+            if (upcoming.size() >= 3) {
+                break;
+            }
+        }
+    }
+
+    if (upcoming.isEmpty()) {
+        return {};
+    }
+
+    return "Upcoming reminders:\n" + upcoming.join("\n");
+}
+
 #else
 MainWindow::MainWindow(void* /*parent*/) noexcept {}
 #endif

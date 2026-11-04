@@ -190,12 +190,16 @@ record_audio() {
     arecord -q -f cd -t wav -d "$RECORD_SECS" "$TMP_WAV" && return 0
   fi
 
-  # PipeWire native recorder
+  # PipeWire native recorder. pw-record echoes status text (e.g. the output
+  # filename) to its own stdout, which would otherwise land directly in
+  # this script's stdout — and that stdout is exactly what the C++ side
+  # reads back as the recognized speech, so it has to stay clean.
   if command -v pw-record >/dev/null 2>&1; then
     timeout "$((RECORD_SECS + 2))" pw-record --rate 16000 --channels 1 --format s16 --target "$source" "$TMP_WAV" \
-      && return 0
+      >/dev/null && return 0
     # Retry without explicit target if default alias is unsupported on some systems.
-    timeout "$((RECORD_SECS + 2))" pw-record --rate 16000 --channels 1 --format s16 "$TMP_WAV" && return 0
+    timeout "$((RECORD_SECS + 2))" pw-record --rate 16000 --channels 1 --format s16 "$TMP_WAV" \
+      >/dev/null && return 0
   fi
 
   # PulseAudio recorder (raw PCM -> wav via Python stdlib).

@@ -4,22 +4,52 @@
 #include <QMainWindow>
 #include <QProcess>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
+#include <QList>
+#include <QTimer>
 
 #include "runtime/memory.hpp"
 #include "runtime/planner.hpp"
 #include "runtime/tools.hpp"
+#include "ai/model_router.hpp"
 
 #include <vector>
+#include <QFuture>
+#include <QFutureWatcher>
+#include <functional>
 
 QT_BEGIN_NAMESPACE
 class QTextEdit;
+class QScrollArea;
 class QLineEdit;
+class QTextEdit;
+class QScrollArea;
 class QPushButton;
 class QProcess;
 class QTimer;
+class QTabBar;
+class QStackedWidget;
+class QMouseEvent;
+class QLabel;
+class QFrame;
 QT_END_NAMESPACE
+
+class TitleBar;
+class NavSidebar;
+class DashboardStatusBar;
+class StatStrip;
+class RightRail;
+class EditorPanel;
+class MonitorPanel;
+class SecurityPage;
+class LogsPage;
+class SettingsPage;
+class SystemStats;
+class BrowserPanel;
+class ChartsPanel;
+class TerminalPanel;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -27,13 +57,46 @@ class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
 
+    // Read-only snapshots of existing backend state, for the dashboard UI
+    // panels to render real data instead of static mockup placeholders.
+    // None of these mutate state beyond the same lazy-load-once caching the
+    // text-command handlers already do (ensureKnowledgeLoaded(), etc).
+    QJsonArray pluginCommandsSnapshot();
+    QStringList recentLearnedFacts(int max = 6);
+    QStringList recentConversation(int max = 6) const;
+    QStringList reminderSummaries() const;
+    QStringList recentHeardCommands(int max = 6) const;
+    // Real activity feed for the right rail's Notifications panel: quick
+    // actions, workflow/plugin triggers, AI tool calls, voice commands, and
+    // proactive nudges all funnel through pushNotification() so the panel
+    // (and the nav sidebar's unread badge) reflect what Codebeat actually did.
+    void pushNotification(const QString& text);
+    QStringList recentNotifications(int max = 8) const;
+    void markNotificationsRead();
+    QString safetySummary();
+    QString voiceAuditLogTail(int maxLines = 300) const;
+    QList<codebeat::ai::ModelRouter::ModelEntry> aiModelEntries() const;
+    bool autoRefreshEnabled() const { return auto_refresh_enabled_; }
+    bool standbyListeningEnabled() const { return standby_listening_enabled_; }
+    bool ollamaEnabled() const { return ollama_enabled_; }
+
 signals:
     void lockRequested();
 
+protected:
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseMoveEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private slots:
     void onSend();
+    void onOllamaReplyReady();
 
 private:
+    enum class ResizeEdge { None, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight };
+    ResizeEdge resizeEdgeAt(const QPoint& pos) const;
+    void buildDashboardUi();
     QString inferIntentCommand(const QString& text) const;
     bool applyTtsStyle(const QString& styleName, QString* normalizedStyle = nullptr);
     QString currentTtsStyleSummary() const;
@@ -63,8 +126,30 @@ private:
     QString voiceAuditSummary() const;
     QString voiceIdentityStatus() const;
     QString evaluateCurrentVoiceIdentity();
+    QString dueReminderNudge() const;
     QString ollamaStatus() const;
     QString ollamaReply(const QString& prompt) const;
+    QString ollamaChatWithTools(const QString& prompt);
+    QString handleToolCall(const QString& toolName, const QString& arguments);
+    QString takeScreenshotAndAnalyze(const QString& question) const;
+    QString resolvePythonBin() const;
+    QString profilePath() const;
+    QJsonObject loadProfile() const;
+    void saveProfile(const QJsonObject& profile) const;
+    QString profileSummary() const;
+    QString rememberProfileFact(const QString& category, const QString& fact) const;
+    QString logActivity(const QString& text) const;
+    QString whatWasIWorkingOn(const QString& when) const;
+    QString runVisionDetect(const QString& imagePath) const;
+    QString runOcr(const QString& imagePath) const;
+    QString ocrScreen() const;
+    QString searchDocuments(const QString& query) const;
+    QStringList searchKnowledgeCorpus(const QString& query) const;
+    void loadReminders();
+    void saveReminders() const;
+    void loadChat();
+    void saveChat() const;
+    void checkReminders();
     void appendVoiceAuditLog(const QString& command, const QString& outcome) const;
     void requestVoiceRoleBadgeRefresh();
     QString enrollOwnerVoiceProfile();
@@ -76,6 +161,7 @@ private:
     void refreshUiNow();
     QString normalizeVoiceTranscript(const QString& text) const;
     static bool launchAny(const QStringList& executables, const QStringList& args = {});
+    static bool containsShellMetacharacters(const QString& cmd);
     QString generateAssistantReply(const QString& text);
     bool isCommandAllowed(const QString& cmd, bool& needsConfirm) const;
     QString loadSafetyPolicy();
@@ -85,15 +171,76 @@ private:
     bool verifyFaceForCriticalAuth(QString& reason) const;
 
     QTextEdit* chatView_{nullptr};
-    QLineEdit* input_{nullptr};
+    QTextEdit* input_{nullptr};
+    // True while the transcript is scrolled to the newest line, so new
+    // output keeps scrolling into view instead of landing off-screen.
+    bool chatFollowTail_{true};
     QPushButton* voiceButton_{nullptr};
     class QLabel* voiceRoleBadge_{nullptr};
     class QLabel* voiceModeBadge_{nullptr};
     class QLabel* heardQueueBadge_{nullptr};
     class QLabel* autoRefreshBadge_{nullptr};
+
+    // Dashboard chrome
+    TitleBar* titleBar_{nullptr};
+    NavSidebar* navSidebar_{nullptr};
+    DashboardStatusBar* dashboardStatusBar_{nullptr};
+    StatStrip* statStrip_{nullptr};
+    RightRail* rightRail_{nullptr};
+    EditorPanel* editorPanel_{nullptr};
+    MonitorPanel* monitorPanel_{nullptr};
+    SecurityPage* securityPage_{nullptr};
+    LogsPage* logsPage_{nullptr};
+    SettingsPage* settingsPage_{nullptr};
+    SystemStats* systemStats_{nullptr};
+    QTimer* statsTimer_{nullptr};
+    ChartsPanel* chartsPanel_{nullptr};
+    int chartsTabIndex_{-1};
+    BrowserPanel* browserPanel_{nullptr};
+    int browserTabIndex_{0};
+    int editorTabIndex_{0};
+    int heardQueueReadMark_{0};
+    QStringList notifications_{};
+    int notificationsReadMark_{0};
+    int securityPageIndex_{0};
+    int logsPageIndex_{0};
+    int settingsPageIndex_{0};
+    void refreshDashboardData();
+    void checkAmbientAwareness();
+    void updateAiHomeSurface();
+    // Switch to the Terminal tab and put the caret in the embedded shell.
+    // Returns false when no real shell is embedded (qtermwidget missing).
+    bool focusEmbeddedTerminal(const QString& command = QString());
+    // Puts the keyboard where the user expects it: the chat composer, or the
+    // shell when the Terminal page is the one on screen.
+    void focusChatInput();
+    void applyChatSearch(const QString& query);
+    QTimer* ambientTimer_{nullptr};
+    bool ambientVsCodeNagged_{false};
+    bool ambientLowBatteryNagged_{false};
+    QTabBar* workspaceTabBar_{nullptr};
+    QStackedWidget* workspaceStack_{nullptr};
+    QLineEdit* chatSearchInput_{nullptr};
+    QLabel* aiGreetingLabel_{nullptr};
+    QLabel* aiHomeStateLabel_{nullptr};
+    QLabel* aiVoiceStatusValue_{nullptr};
+    QLabel* aiModelStatusValue_{nullptr};
+    QLabel* aiSystemStatusValue_{nullptr};
+    QFrame* heroFrame_{nullptr};
+    QScrollArea* heroScroll_{nullptr};
+    QFrame* aiOrbFrame_{nullptr};
+    TerminalPanel* terminalPanel_{nullptr};
+    int terminalTabIndex_{1};
+    QTimer* aiOrbPulseTimer_{nullptr};
+    int aiOrbPulseTick_{0};
+    ResizeEdge activeResizeEdge_{ResizeEdge::None};
+    QPoint resizeStartGlobalPos_{};
+    QRect resizeStartGeometry_{};
     bool voiceCaptureInProgress_{false};
     QProcess* activeVoiceProcess_{nullptr};
+    QProcess* standbyProcess_{nullptr};
     QProcess* activeSpeechProcess_{nullptr};
+    bool assistant_reply_rendered_{false};
     std::vector<QString> notes_{};
     std::vector<QString> knowledge_corpus_{};
     bool knowledge_loaded_{false};
@@ -152,6 +299,22 @@ private:
     int auto_refresh_interval_ms_{4000};
     QTimer* auto_refresh_timer_{nullptr};
     QStringList heard_queue_{};
+    QFutureWatcher<QString> ollama_watcher_{};
+    QString pending_ollama_prompt_{};
+
+    codebeat::ai::ModelRouter model_router_{};
+
+    QJsonArray conversation_history_{};
+    bool streaming_in_progress_{false};
+    QString streaming_response_{};
+
+    struct Reminder {
+        QString text;
+        qint64 due_epoch_secs{0};
+        bool notified{false};
+    };
+    std::vector<Reminder> reminders_{};
+    QTimer* reminder_timer_{nullptr};
 };
 #else
 class MainWindow final {
