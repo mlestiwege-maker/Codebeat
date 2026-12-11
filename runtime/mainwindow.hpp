@@ -350,6 +350,7 @@ private:
     QStringList heard_queue_{};
     QFutureWatcher<QString> ollama_watcher_{};
     QString pending_ollama_prompt_{};
+    QString queued_ollama_prompt_{};
 
     codebeat::ai::ModelRouter model_router_{};
 

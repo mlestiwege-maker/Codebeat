@@ -36,6 +36,7 @@
 #include <QTabBar>
 #include <QStackedWidget>
 #include <QMessageBox>
+#include <QShortcut>
 #include <QToolButton>
 #include <QMouseEvent>
 #include <QScrollArea>
@@ -749,8 +750,93 @@ QString MainWindow::enrollTrustedVoiceProfile() {
 }
 
 void MainWindow::requestVoiceRoleBadgeRefresh() {
-    evaluateCurrentVoiceIdentity();
-    updateVoiceRoleBadge();
+    // Async: the identity check spawns Python (up to 15s timeout) — running
+    // it on the GUI thread froze the window on every voice command/startup.
+    if (voice_identity_refresh_in_progress_) {
+        voice_identity_refresh_pending_ = true;
+        return;
+    }
+    voice_identity_refresh_in_progress_ = true;
+
+    const QString rootDir = codebeatRootDir();
+    const QString lastVoicePath = rootDir + "/data/processed/last_voice.wav";
+    const QString ownerPath = rootDir + "/data/processed/voice_owner_profile.npz";
+    const QString trustedPath = rootDir + "/data/processed/voice_trusted_profile.npz";
+    voice_owner_profile_path_ = ownerPath;
+    voice_trusted_profile_path_ = trustedPath;
+    const QString python = resolvePythonBin();
+    const bool ownerMode = voice_owner_mode_enabled_;
+
+    auto* watcher = new QFutureWatcher<QString>(this);
+    QObject::connect(watcher, &QFutureWatcher<QString>::finished, this,
+                     [this, watcher, ownerPath, trustedPath]() {
+                         const QString result = watcher->result();
+                         watcher->deleteLater();
+                         last_voice_score_ = 1.0;
+                         last_voice_label_ = QStringLiteral("unknown");
+                         last_voice_role_ = QStringLiteral("unknown");
+                         last_voice_is_owner_ = false;
+                         voice_owner_profile_path_ = ownerPath;
+                         voice_trusted_profile_path_ = trustedPath;
+                         if (result.startsWith(QStringLiteral("owner|"))) {
+                             last_voice_label_ = QStringLiteral("owner");
+                             last_voice_role_ = QStringLiteral("owner");
+                             last_voice_is_owner_ = true;
+                             last_voice_score_ = result.section('|', 1).toDouble();
+                         } else if (result.startsWith(QStringLiteral("trusted|"))) {
+                             last_voice_label_ = QStringLiteral("trusted");
+                             last_voice_role_ = QStringLiteral("trusted");
+                             last_voice_score_ = result.section('|', 1).toDouble();
+                         }
+                         voice_identity_refresh_in_progress_ = false;
+                         updateVoiceRoleBadge();
+                         if (voice_identity_refresh_pending_) {
+                             voice_identity_refresh_pending_ = false;
+                             requestVoiceRoleBadgeRefresh();
+                         }
+                     });
+    watcher->setFuture(QtConcurrent::run(
+        [python, rootDir, lastVoicePath, ownerPath, trustedPath, ownerMode]() -> QString {
+            auto runCheck = [&](const QString& profilePath) -> QString {
+                if (!QFileInfo::exists(profilePath) || !QFileInfo::exists(lastVoicePath)) {
+                    return {};
+                }
+                QProcess proc;
+                proc.setWorkingDirectory(rootDir);
+                proc.start(python, {QStringLiteral("runtime/voice_profile.py"), QStringLiteral("--profile"), profilePath,
+                                    QStringLiteral("--wav"), lastVoicePath, QStringLiteral("--check")});
+                if (!proc.waitForFinished(15000)) {
+                    proc.kill();
+                    return {};
+                }
+                const auto output = QString::fromUtf8(proc.readAllStandardOutput() + proc.readAllStandardError());
+                for (const auto& line : output.split('\n', Qt::SkipEmptyParts)) {
+                    if (!line.contains(QStringLiteral("label="))) {
+                        continue;
+                    }
+                    const auto label = line.section("label=", 1).section(' ', 0, 0).trimmed().toLower();
+                    if (label.isEmpty()) {
+                        continue;
+                    }
+                    const auto scorePart = line.section("score=", 1).section(' ', 0, 0).trimmed();
+                    bool ok = false;
+                    const double score = scorePart.toDouble(&ok);
+                    return ok ? label + "|" + QString::number(score, 'f', 5) : label;
+                }
+                return {};
+            };
+            const QString owner = runCheck(ownerPath);
+            if (owner.startsWith(QStringLiteral("owner"))) {
+                return QStringLiteral("owner|") + owner.section('|', 1);
+            }
+            if (ownerMode) {
+                const QString trusted = runCheck(trustedPath);
+                if (trusted.startsWith(QStringLiteral("owner"))) {
+                    return QStringLiteral("trusted|") + trusted.section('|', 1);
+                }
+            }
+            return {};
+        }));
 }
 
 QJsonObject MainWindow::loadProfile() const {
@@ -2626,6 +2712,9 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
 
     current_send_from_voice_ = true;
     setHeroVisible(false);  // show the conversation the reply lands in
+    if (navSidebar_ != nullptr) {
+        navSidebar_->setActiveItem(QStringLiteral("chat"));
+    }
     onSend();
 }
 
@@ -3148,9 +3237,6 @@ void MainWindow::drainStandbyQueue() {
 }
 
 void MainWindow::setHeroVisible(bool visible) {
-    if (navSidebar_ != nullptr) {
-        navSidebar_->setActiveItem(visible ? QStringLiteral("dashboard") : QStringLiteral("chat"));
-    }
     if (heroFrame_ != nullptr) {
         heroFrame_->setVisible(visible);
     }
@@ -3237,6 +3323,9 @@ void MainWindow::submitVoiceCommand(const QString& command, const QString& rawHe
     }
     current_send_from_voice_ = true;
     setHeroVisible(false);  // show the conversation the reply lands in
+    if (navSidebar_ != nullptr) {
+        navSidebar_->setActiveItem(QStringLiteral("chat"));
+    }
     onSend();
 }
 
@@ -4135,6 +4224,7 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
 }
 
 void MainWindow::runQuickAction(const QString& text) {
+    setHeroVisible(false);
     input_->setPlainText(text);
     onSend();
 }
@@ -5081,8 +5171,7 @@ void MainWindow::buildDashboardUi() {
 
         const int hour = QTime::currentTime().hour();
         const QString greetingWord = (hour < 12) ? "Good morning" : (hour < 17) ? "Good afternoon" : "Good evening";
-        const QString firstName = ownerDisplayName().section(' ', 0, 0);
-        aiGreetingLabel_ = new QLabel(greetingWord + ", " + firstName + " 👋", heroCore);
+        aiGreetingLabel_ = new QLabel(greetingWord + ", Sir 👋", heroCore);
         aiGreetingLabel_->setAlignment(Qt::AlignCenter);
         aiGreetingLabel_->setStyleSheet(
             QString("color: %1; font-family: 'Segoe UI'; font-size: 20px; font-weight: 800; border: none; background: transparent;")
@@ -5138,6 +5227,9 @@ void MainWindow::buildDashboardUi() {
             heroPrompt->clear();
             input_->setPlainText(text);
             setHeroVisible(false);
+            if (navSidebar_ != nullptr) {
+                navSidebar_->setActiveItem(QStringLiteral("chat"));
+            }
             onSend();
         });
         // Added to heroLayout after the chips row (mockup order).
@@ -5181,14 +5273,15 @@ void MainWindow::buildDashboardUi() {
             btn->setStyleSheet(
                 "QPushButton { background-color: rgba(8, 24, 46, 215); color: #d9f1ff; border: 1px solid rgba(56,189,248,150); border-radius: 21px; padding: 6px 18px; font-family: 'Segoe UI'; font-size: 12px; font-weight: 600; }"
                 "QPushButton:hover { border-color: #38bdf8; color: #ffffff; background-color: rgba(14, 42, 72, 220); }");
-            QObject::connect(btn, &QPushButton::clicked, this, [this, command]() {
+            QObject::connect(btn, &QPushButton::clicked, this, [this, command, heroPrompt]() {
                 if (command == QStringLiteral("__search__")) {
                     titleBar_->searchInput()->setFocus();
                 } else if (command == QStringLiteral("__workflows__")) {
                     workspaceTabBar_->setCurrentIndex(5);
                 } else if (command == QStringLiteral("__openapp__")) {
-                    input_->setPlainText(QStringLiteral("open "));
-                    input_->setFocus();
+                    heroPrompt->setText(QStringLiteral("open "));
+                    heroPrompt->setFocus();
+                    heroPrompt->setCursorPosition(heroPrompt->text().size());
                 } else if (command == QStringLiteral("__system__")) {
                     workspaceTabBar_->setCurrentIndex(4);
                 } else {
@@ -5524,11 +5617,19 @@ auto* inputSection = new QFrame(chatFrame);
                           const QString prompt =
                               QString("Summarize this webpage titled \"%1\" in a few sentences:\n\n%2")
                                   .arg(title, pageText.left(6000));
-                          const QString summary = ollamaReply(prompt);
-                          chatView_->append(summary.isEmpty()
-                                                 ? "Codebeat: (enable Ollama with CODEBEAT_OLLAMA_ENABLED=1 to "
-                                                   "summarize pages)"
-                                                 : summary.toHtmlEscaped());
+                          // Async: a sync ollamaReply() here blocked the UI
+                          // thread for the whole generation.
+                          auto* watcher = new QFutureWatcher<QString>(this);
+                          QObject::connect(watcher, &QFutureWatcher<QString>::finished, this,
+                                           [this, watcher]() {
+                                               const QString summary = watcher->result();
+                                               chatView_->append(summary.isEmpty()
+                                                                      ? "Codebeat: (enable Ollama with CODEBEAT_OLLAMA_ENABLED=1 to "
+                                                                        "summarize pages)"
+                                                                      : summary.toHtmlEscaped());
+                                               watcher->deleteLater();
+                                           });
+                          watcher->setFuture(QtConcurrent::run([this, prompt]() { return ollamaReply(prompt); }));
                       });
 
     // --- Charts page: displays stored charts in a grid ---
@@ -5707,6 +5808,12 @@ auto* inputSection = new QFrame(chatFrame);
     });
     QObject::connect(titleBar_, &TitleBar::closeClicked, this, [this]() { close(); });
     QObject::connect(titleBar_, &TitleBar::lockRequested, this, [this]() { emit lockRequested(); });
+
+    auto* ctrlKShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
+    QObject::connect(ctrlKShortcut, &QShortcut::activated, this, [this]() {
+        titleBar_->searchInput()->setFocus();
+        titleBar_->searchInput()->selectAll();
+    });
 
 QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         chatView_->clear();
@@ -6164,7 +6271,15 @@ if (lowerText == "clear" || lowerText == "clear chat" || lowerText == "clear scr
     }
 
     if (ollama_watcher_.isRunning()) {
-        ollama_watcher_.waitForFinished();
+        // Never block the UI thread on a generation (the window manager
+        // flags the app Not Responding after a few seconds). Queue the
+        // prompt; onOllamaReplyReady() submits it when the reply lands.
+        queued_ollama_prompt_ = text;
+        chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> Still working on your previous request, sir — I've queued that one.");
+        input_->clear();
+        focusChatInput();
+        saveChat();
+        return;
     }
 
     pending_ollama_prompt_ = text;
@@ -6222,20 +6337,25 @@ void MainWindow::onOllamaReplyReady() {
 
     memory_.push("assistant: " + response.toStdString());
     last_user_message_ = text;
-    if (current_send_from_voice_) {
-        // Spoken replies to voice commands get a Jarvis-style acknowledgement.
-        // The chat text itself is unchanged.
+    {
+        // Jarvis addresses Sir: every spoken reply carries a short polite
+        // acknowledgement. The chat text itself is unchanged.
         current_send_from_voice_ = false;
         static const char* acks[] = {"Certainly, sir. ", "At once, sir. ",
                                      "Very good, sir. ", "Of course, sir. "};
         const QString ack = QString::fromLatin1(acks[voiceReplyAckIndex_++ % 4]);
         speakText(ack + response);
-    } else {
-        speakText(response);
     }
     checkReminders();
     focusChatInput();
     saveChat();
+
+    if (!queued_ollama_prompt_.trimmed().isEmpty()) {
+        const QString queued = queued_ollama_prompt_;
+        queued_ollama_prompt_.clear();
+        input_->setPlainText(queued);
+        onSend();
+    }
 }
 
 void MainWindow::loadReminders() {

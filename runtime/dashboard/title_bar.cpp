@@ -49,7 +49,7 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
     // Logo + name — the same brain mark drawn on the splash screen, so the
     // branding is consistent from login through the dashboard.
     auto* logo = new QLabel(this);
-    logo->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(30));
+    logo->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(38));
     layout->addWidget(logo);
 
     auto* nameBox = new QWidget(this);

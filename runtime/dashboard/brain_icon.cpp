@@ -60,7 +60,7 @@ QPixmap renderBrainPixmap(int sizePx) {
     QPainter p(&pixmap);
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    const auto paths = buildBrainPaths();
+    static const BrainPaths paths = buildBrainPaths();
     const qreal scale = sizePx * 0.46;
     const QPointF center(sizePx / 2.0, sizePx / 2.0);
 
@@ -74,32 +74,32 @@ QPixmap renderBrainPixmap(int sizePx) {
     // Neon glow: draw the path multiple times with decreasing opacity and increasing width
     for (int i = 3; i > 0; --i) {
         const quint8 a = static_cast<quint8>(30 * i);
-        QPen glowL(QColor(leftColor.red(), leftColor.green(), leftColor.blue(), a), (2.2 + i * 1.8) / scale);
+        QPen glowL(QColor(leftColor.red(), leftColor.green(), leftColor.blue(), a), (3.0 + i * 1.5) / scale);
         glowL.setJoinStyle(Qt::RoundJoin);
         p.setPen(glowL);
         p.drawPath(paths.left);
         p.drawPath(paths.leftFolds);
 
-        QPen glowR(QColor(rightColor.red(), rightColor.green(), rightColor.blue(), a), (2.2 + i * 1.8) / scale);
+        QPen glowR(QColor(rightColor.red(), rightColor.green(), rightColor.blue(), a), (3.0 + i * 1.5) / scale);
         glowR.setJoinStyle(Qt::RoundJoin);
         p.setPen(glowR);
         p.drawPath(paths.right);
         p.drawPath(paths.rightFolds);
     }
 
-    QPen leftPen(leftColor, 2.6 / scale);
+    QPen leftPen(leftColor, 3.4 / scale);
     leftPen.setJoinStyle(Qt::RoundJoin);
     p.setPen(leftPen);
     p.drawPath(paths.left);
     p.drawPath(paths.leftFolds);
 
-    QPen rightPen(rightColor, 2.6 / scale);
+    QPen rightPen(rightColor, 3.4 / scale);
     rightPen.setJoinStyle(Qt::RoundJoin);
     p.setPen(rightPen);
     p.drawPath(paths.right);
     p.drawPath(paths.rightFolds);
 
-    QPen dividePen(QColor(235, 245, 255), 1.8 / scale);
+    QPen dividePen(QColor(235, 245, 255), 2.2 / scale);
     p.setPen(dividePen);
     p.drawLine(QPointF(0, -0.44), QPointF(0, 0.46));
 

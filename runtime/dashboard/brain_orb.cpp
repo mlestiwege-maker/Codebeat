@@ -84,7 +84,7 @@ void BrainOrb::paintEvent(QPaintEvent* /*event*/) {
     // render has a filled square background — outline only here, like the
     // splash screen's hero).
     {
-        const auto paths = codebeat::dashboard::brainicon::buildBrainPaths();
+        static const auto paths = codebeat::dashboard::brainicon::buildBrainPaths();
         const qreal scale = s * 0.40;
         p.save();
         p.translate(center.x(), center.y() - s * 0.035);

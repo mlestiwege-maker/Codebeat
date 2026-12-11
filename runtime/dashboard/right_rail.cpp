@@ -425,7 +425,7 @@ void RightRail::refreshRunningApps() {
         rowLayout->setSpacing(8);
         if (row.display == QStringLiteral("Codebeat")) {
             auto* icon = new QLabel(this);
-            icon->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(18));
+            icon->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(22));
             icon->setFixedSize(22, 22);
             icon->setAlignment(Qt::AlignCenter);
             icon->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
