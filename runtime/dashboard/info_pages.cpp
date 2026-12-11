@@ -280,6 +280,12 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
         QObject::connect(themeCombo_, &QComboBox::currentTextChanged, this, [this](const QString&) {
             emit themeSceneChanged(themeCombo_->currentData().toString());
         });
+        auto* wizardBtn = new QPushButton(QStringLiteral("🧙 Run setup wizard"), card);
+        wizardBtn->setCursor(Qt::PointingHandCursor);
+        wizardBtn->setStyleSheet(pillSecondaryStyle());
+        QObject::connect(wizardBtn, &QPushButton::clicked, this,
+                         [this]() { emit setupWizardRequested(); });
+        cardLayout->addWidget(wizardBtn, 0, Qt::AlignLeft);
     }
 
     addGroupTitle(QStringLiteral("DOCUMENT SEARCH (SEMANTIC)"));

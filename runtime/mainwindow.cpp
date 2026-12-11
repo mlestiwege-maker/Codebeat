@@ -80,6 +80,7 @@
 #include "runtime/dashboard/conversations_panel.hpp"
 #include "runtime/dashboard/markdown_html.hpp"
 #include "runtime/dashboard/tasks_panel.hpp"
+#include "runtime/dashboard/setup_wizard.hpp"
 #include "runtime/dashboard/workflow_builder.hpp"
 #include "runtime/dashboard/dock_bar.hpp"
 
@@ -3291,6 +3292,7 @@ MainWindow::~MainWindow() {
 
 void MainWindow::beginUnlockedSession() {
     unlocked_session_ = true;
+    QTimer::singleShot(800, this, [this]() { maybeShowSetupWizard(); });
     if (standbyQueueTimer_ != nullptr) {
         standbyQueueTimer_->start();
     }
@@ -7262,6 +7264,8 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         }
         pushNotification(QStringLiteral("Screen worklog ") + (on ? QStringLiteral("enabled") : QStringLiteral("disabled")));
     });
+    QObject::connect(settingsPage_, &SettingsPage::setupWizardRequested, this,
+                     [this]() { showSetupWizard(); });
     QObject::connect(settingsPage_, &SettingsPage::themeSceneChanged, this, [this](const QString& key) {
         const int idx = key == QStringLiteral("day") ? 1
             : key == QStringLiteral("night") ? 2
@@ -7546,6 +7550,43 @@ void MainWindow::refreshWorklogPanel() {
         }
     }
     tasksPanel_->setWorklogEntries(items);
+}
+
+void MainWindow::maybeShowSetupWizard() {
+    if (setupWizardShown_) {
+        return;
+    }
+    setupWizardShown_ = true;
+    if (qEnvironmentVariable("CODEBEAT_SETUP_DONE").trimmed() == QStringLiteral("1")) {
+        return;
+    }
+    const QString root = codebeatRootDir();
+    const bool hasVoice = QFileInfo::exists(root + QStringLiteral("/data/processed/voice_owner_profile.npz"));
+    const bool hasFace = QFileInfo::exists(root + QStringLiteral("/data/processed/face_profile.npz"));
+    if (!hasVoice && !hasFace) {
+        showSetupWizard();
+    }
+}
+
+void MainWindow::showSetupWizard() {
+    if (setupWizard_ == nullptr) {
+        setupWizard_ = new SetupWizard(this);
+        QObject::connect(setupWizard_, &SetupWizard::enrollVoiceRequested, this,
+                         [this]() { runQuickAction("voice enroll owner"); });
+        QObject::connect(setupWizard_, &SetupWizard::enrollFaceRequested, this,
+                         [this]() { runQuickAction("auth face"); });
+        QObject::connect(setupWizard_, &QWizard::finished, this, [this](int result) {
+            if (result == QWizard::Accepted) {
+                persistEnvValue(QStringLiteral("CODEBEAT_SETUP_DONE"), QStringLiteral("1"));
+                if (setupWizard_ != nullptr && setupWizard_->enableStandbyChecked()) {
+                    setStandbyListening(true);
+                }
+            }
+        });
+    }
+    setupWizard_->show();
+    setupWizard_->raise();
+    setupWizard_->activateWindow();
 }
 
 QString MainWindow::morningBriefingText() {

@@ -59,6 +59,7 @@ class HomeBackdrop;
 class DockBar;
 class ConversationsPanel;
 class TasksPanel;
+class SetupWizard;
 class RecentProjectsPanel;
 class CurrentTaskPanel;
 class MemoryCardPanel;
@@ -217,6 +218,8 @@ private:
     void refreshWorkflowBuilder();
     void persistEnvValue(const QString& key, const QString& value);
     void refreshSettingsPickers();
+    void showSetupWizard();
+    void maybeShowSetupWizard();
     void captureWorklogEntry();
     void appendWorklogEntry(const QString& windowTitle, const QString& ocrSnippet);
     void refreshWorklogPanel();
@@ -408,6 +411,8 @@ private:
     QLabel* chatModelLabel_{nullptr};
     bool chatModelsLoaded_{false};
     TasksPanel* tasksPanel_{nullptr};
+    SetupWizard* setupWizard_{nullptr};
+    bool setupWizardShown_{false};
     WorkflowsPanel* workflowsPanel_{nullptr};
     WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};
     QTimer* workflowTimer_{nullptr};

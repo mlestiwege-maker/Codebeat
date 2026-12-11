@@ -74,6 +74,7 @@ signals:
     void ttsRateChanged(int rate);
     void semanticIndexRequested();
     void themeSceneChanged(const QString& sceneKey);
+    void setupWizardRequested();
     void worklogToggled(bool enabled);
     void semanticPullRequested();
 
