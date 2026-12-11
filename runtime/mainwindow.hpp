@@ -22,9 +22,11 @@
 
 QT_BEGIN_NAMESPACE
 class QTextEdit;
+class QLayout;
 class QScrollArea;
 class QLineEdit;
 class QTextEdit;
+class QLayout;
 class QScrollArea;
 class QPushButton;
 class QProcess;
@@ -38,6 +40,12 @@ QT_END_NAMESPACE
 
 class TitleBar;
 class NavSidebar;
+class BrainOrb;
+class HomeBackdrop;
+class DockBar;
+class RecentProjectsPanel;
+class CurrentTaskPanel;
+class MemoryCardPanel;
 class DashboardStatusBar;
 class StatStrip;
 class RightRail;
@@ -56,6 +64,7 @@ class MainWindow final : public QMainWindow {
 
 public:
     explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
 
     // Voice standby is only armed while unlocked (after the splash screen
     // authenticates). gui_main calls these on unlock / re-lock so the
@@ -93,6 +102,7 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
@@ -110,6 +120,7 @@ private:
     QString stripWakePrefix(const QString& text) const;
     static bool isInterruptCommand(const QString& text);
     void handleStandbyTranscript(const QString& rawText);
+    void setHeroVisible(bool visible);
     void scheduleNextStandbyCapture(int delayMs = 250);
     void setStandbyListening(bool enabled);
     QString codebeatRootDir() const;
@@ -148,6 +159,7 @@ private:
     QString handleToolCall(const QString& toolName, const QString& arguments);
     QString takeScreenshotAndAnalyze(const QString& question) const;
     QString resolvePythonBin() const;
+    QString ownerDisplayName() const;
     QString profilePath() const;
     QJsonObject loadProfile() const;
     void saveProfile(const QJsonObject& profile) const;
@@ -242,8 +254,19 @@ private:
     QLabel* aiModelStatusValue_{nullptr};
     QLabel* aiSystemStatusValue_{nullptr};
     QFrame* heroFrame_{nullptr};
+    QLayout* chatSearchRow_{nullptr};
+    QFrame* chatFrame_{nullptr};
+    QFrame* inputSection_{nullptr};
     QScrollArea* heroScroll_{nullptr};
     QFrame* aiOrbFrame_{nullptr};
+    BrainOrb* brainOrb_{nullptr};
+    HomeBackdrop* homeBackdrop_{nullptr};
+    QWidget* centerCol_{nullptr};
+    QLabel* heroClockLabel_{nullptr};
+    DockBar* dockBar_{nullptr};
+    RecentProjectsPanel* recentProjectsPanel_{nullptr};
+    CurrentTaskPanel* currentTaskPanel_{nullptr};
+    MemoryCardPanel* memoryCardPanel_{nullptr};
     TerminalPanel* terminalPanel_{nullptr};
     int terminalTabIndex_{1};
     QTimer* aiOrbPulseTimer_{nullptr};

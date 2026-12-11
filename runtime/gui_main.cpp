@@ -13,7 +13,7 @@ int main(int argc, char* argv[]) {
     MainWindow window;
     QObject::connect(&splash, &SplashScreen::finished, [&]() {
         splash.close();
-        window.show();
+        window.showMaximized();
         window.beginUnlockedSession();
     });
 

@@ -258,6 +258,39 @@ QIcon navIcon(NavIcon kind, const QColor& color, int size) {
             painter.drawArc(QRectF(9.6, 16.6, 4.8, 4.6), 180 * 16, 180 * 16);
             break;
         }
+        case NavIcon::Mic: {
+            painter.drawRoundedRect(QRectF(9.4, 2.8, 5.2, 11.4), 2.6, 2.6);
+            painter.drawArc(QRectF(5.4, 8.0, 13.2, 11.0), 0 * 16, 180 * 16);
+            painter.drawLine(QPointF(12.0, 19.0), QPointF(12.0, 21.2));
+            painter.drawLine(QPointF(8.0, 21.2), QPointF(16.0, 21.2));
+            break;
+        }
+        case NavIcon::Code: {
+            painter.drawPolyline(QPolygonF({QPointF(8.2, 7.0), QPointF(3.6, 12.0), QPointF(8.2, 17.0)}));
+            painter.drawPolyline(QPolygonF({QPointF(15.8, 7.0), QPointF(20.4, 12.0), QPointF(15.8, 17.0)}));
+            painter.drawLine(QPointF(13.4, 5.0), QPointF(10.6, 19.0));
+            break;
+        }
+        case NavIcon::Globe: {
+            painter.drawEllipse(QRectF(3.6, 3.6, 16.8, 16.8));
+            painter.drawEllipse(QRectF(8.2, 3.6, 7.6, 16.8));
+            painter.drawLine(QPointF(3.8, 12.0), QPointF(20.2, 12.0));
+            break;
+        }
+        case NavIcon::Book: {
+            painter.drawRoundedRect(QRectF(5.0, 3.4, 14.0, 17.2), 1.8, 1.8);
+            painter.drawLine(QPointF(8.6, 3.4), QPointF(8.6, 20.6));
+            painter.drawLine(QPointF(11.4, 8.2), QPointF(16.2, 8.2));
+            painter.drawLine(QPointF(11.4, 12.0), QPointF(16.2, 12.0));
+            break;
+        }
+        case NavIcon::FileOpen: {
+            painter.drawPolyline(QPolygonF({QPointF(3.4, 19.4), QPointF(3.4, 5.4), QPointF(9.6, 5.4),
+                                            QPointF(11.6, 8.4), QPointF(20.6, 8.4), QPointF(20.6, 19.4),
+                                            QPointF(3.4, 19.4)}));
+            painter.drawRoundedRect(QRectF(8.2, 11.4, 8.4, 5.6), 1.2, 1.2);
+            break;
+        }
         case NavIcon::Settings: {
             for (int i = 0; i < 3; ++i) {
                 const qreal y = 6.4 + i * 5.6;

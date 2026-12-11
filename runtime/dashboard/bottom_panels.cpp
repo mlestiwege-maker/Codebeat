@@ -1,6 +1,7 @@
 #include "runtime/dashboard/bottom_panels.hpp"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
@@ -15,6 +16,7 @@
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <vector>
 
 #include "runtime/dashboard/theme.hpp"
@@ -81,64 +83,48 @@ QuickActionsPanel::QuickActionsPanel(QWidget* parent) : QWidget(parent) {
     makePanelHeader(this, layout, "Quick Actions", "");
 
     struct Action {
-        QString label;  // "\n" marks the mockup's two-line wrap
+        QString label;
         QString icon;
         QStyle::StandardPixmap fallback;
         QString command;  // empty => special signal below
     };
     const std::vector<Action> actions = {
-        {"Open VS\nCode", "applications-development", QStyle::SP_DesktopIcon, "open vs code"},
-        {"Open\nChrome", "internet-web-browser", QStyle::SP_DriveNetIcon, "open chrome"},
-        {"Terminal", "utilities-terminal", QStyle::SP_ComputerIcon, "open terminal"},
-        {"Search\nWeb", "edit-find", QStyle::SP_FileDialogContentsView, "search web"},
-        {"Take\nScreenshot", "camera-photo", QStyle::SP_DesktopIcon, "take screenshot"},
-        {"System\nClean", "edit-clear", QStyle::SP_DialogResetButton, "refresh app"},
-        {"Lock\nScreen", "system-lock-screen", QStyle::SP_DialogApplyButton, "lock"},
-        {"Voice\nCommand", "audio-input-microphone", QStyle::SP_MediaVolume, "__voice__"},
-        {"Open\nFiles", "folder-open", QStyle::SP_DirOpenIcon, "open downloads folder"},
-        {"Run\nCommand", "utilities-terminal", QStyle::SP_ComputerIcon, "__run__"},
-        {"System\nInfo", "dialog-information", QStyle::SP_MessageBoxInformation, "status"},
-        {"More\nTools", "applications-other", QStyle::SP_FileDialogDetailedView, "help"},
+        {"Open VS Code", "applications-development", QStyle::SP_DesktopIcon, "open vs code"},
+        {"Open Terminal", "utilities-terminal", QStyle::SP_ComputerIcon, "open terminal"},
     };
 
-    auto* grid = new QGridLayout();
-    grid->setSpacing(6);
-    for (int i = 0; i < static_cast<int>(actions.size()); ++i) {
-        const auto& action = actions[i];
-        auto* btn = new QToolButton(this);
+    for (const auto& action : actions) {
+        auto* btn = new QPushButton(this);
         btn->setCursor(Qt::PointingHandCursor);
         btn->setIcon(themedIcon(action.icon, action.fallback));
-        btn->setIconSize(QSize(16, 16));
-        btn->setText(action.label);
-        btn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
-        btn->setFixedHeight(44);
+        btn->setIconSize(QSize(18, 18));
+        btn->setText("  " + action.label);
+        btn->setMinimumHeight(34);
         btn->setStyleSheet(
-            QString("QToolButton {"
-                    "  background-color: %1;"
-                    "  color: %2;"
-                    "  border: 1px solid %3;"
+            QString("QPushButton {"
+                    "  background-color: transparent;"
+                    "  color: %1;"
+                    "  border: none;"
                     "  border-radius: 8px;"
+                    "  text-align: left;"
                     "  font-family: 'Segoe UI';"
-                    "  font-size: 8px;"
+                    "  font-size: 12px;"
+                    "  padding: 4px 10px;"
                     "}"
-                    "QToolButton:hover { border: 1px solid %4; }")
-                .arg(kBgInset, kTextSecondary, kBorder,
-                     kAccentCyan));
-        grid->addWidget(btn, i / 4, i % 4);
+                    "QPushButton:hover { background-color: rgba(56,189,248,24); color: %2; }")
+                .arg(kTextPrimary, kAccentCyan));
+        layout->addWidget(btn);
 
-        if (action.command == "__voice__") {
-            QObject::connect(btn, &QToolButton::clicked, this,
+        if (action.command == QStringLiteral("__voice__")) {
+            QObject::connect(btn, &QPushButton::clicked, this,
                               [this]() { emit voiceCommandRequested(); });
-        } else if (action.command == "__run__") {
-            QObject::connect(btn, &QToolButton::clicked, this,
-                              [this]() { emit runCommandRequested(); });
         } else {
             const QString command = action.command;
-            QObject::connect(btn, &QToolButton::clicked, this,
+            QObject::connect(btn, &QPushButton::clicked, this,
                               [this, command]() { emit quickActionTriggered(command); });
         }
     }
-    layout->addLayout(grid);
+    layout->addStretch();
 }
 
 namespace {
@@ -391,4 +377,195 @@ void ModelsPanel::setModels(const QList<codebeat::ai::ModelRouter::ModelEntry>& 
         rowLayout->addWidget(status);
         rowsLayout_->addLayout(rowLayout);
     }
+}
+
+
+namespace {
+
+QString relativeAgo(const QDateTime& when) {
+    const qint64 secs = when.secsTo(QDateTime::currentDateTime());
+    if (secs < 60) {
+        return QStringLiteral("just now");
+    }
+    if (secs < 3600) {
+        return QStringLiteral("%1m ago").arg(secs / 60);
+    }
+    if (secs < 86400) {
+        return QStringLiteral("%1h ago").arg(secs / 3600);
+    }
+    return QStringLiteral("%1d ago").arg(secs / 86400);
+}
+
+}  // namespace
+
+RecentProjectsPanel::RecentProjectsPanel(QWidget* parent) : QWidget(parent) {
+    setStyleSheet(cardFrame(QColor(kBorder)));
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(12, 10, 12, 10);
+    layout->setSpacing(8);
+
+    auto* header = new QHBoxLayout();
+    header->setSpacing(8);
+    header->addWidget(iconBadge(this, "folder-open", QStyle::SP_DirOpenIcon, QColor(kAccentCyan)));
+    auto* title = new QLabel("Recent Projects", this);
+    title->setStyleSheet(panelTitleLabel());
+    header->addWidget(title);
+    header->addStretch();
+    layout->addLayout(header);
+
+    rowsLayout_ = new QVBoxLayout();
+    rowsLayout_->setSpacing(6);
+    layout->addLayout(rowsLayout_);
+    layout->addStretch();
+    refreshProjects();
+}
+
+void RecentProjectsPanel::refreshProjects() {
+    if (rowsLayout_ == nullptr) {
+        return;
+    }
+    clearLayout(rowsLayout_);
+
+    struct Cand {
+        QString path;
+        QDateTime mtime;
+    };
+    QVector<Cand> cands;
+    const QString home = QDir::homePath();
+    for (const QString& base : {home + "/Desktop/projects", home + "/Documents", home + "/projects"}) {
+        const QDir dir(base);
+        if (!dir.exists()) {
+            continue;
+        }
+        for (const auto& info : dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+            cands.push_back({info.absoluteFilePath(), info.lastModified()});
+        }
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const Cand& a, const Cand& b) { return a.mtime > b.mtime; });
+
+    if (cands.isEmpty()) {
+        auto* empty = new QLabel("No recent projects found.", this);
+        empty->setStyleSheet(mutedLabel());
+        rowsLayout_->addWidget(empty);
+        return;
+    }
+
+    int shown = 0;
+    for (const auto& cand : cands) {
+        if (shown++ >= 2) {
+            break;
+        }
+        auto* row = new QPushButton(this);
+        row->setCursor(Qt::PointingHandCursor);
+        row->setStyleSheet(
+            "QPushButton { background: transparent; border: none; text-align: left; padding: 2px 4px; }"
+            "QPushButton:hover { background-color: rgba(56,189,248,24); border-radius: 8px; }");
+        auto* rowLayout = new QHBoxLayout(row);
+        rowLayout->setContentsMargins(2, 2, 2, 2);
+        rowLayout->setSpacing(8);
+        auto* textBox = new QWidget(row);
+        textBox->setStyleSheet("background: transparent; border: none;");
+        auto* textLayout = new QVBoxLayout(textBox);
+        textLayout->setContentsMargins(0, 0, 0, 0);
+        textLayout->setSpacing(0);
+        auto* name = new QLabel(QFileInfo(cand.path).fileName(), textBox);
+        name->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+                .arg(kTextPrimary));
+        auto* ago = new QLabel("Last opened " + relativeAgo(cand.mtime), textBox);
+        ago->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; border: none; background: transparent;")
+                .arg(kTextMuted));
+        textLayout->addWidget(name);
+        textLayout->addWidget(ago);
+        rowLayout->addWidget(textBox, 1);
+        QObject::connect(row, &QPushButton::clicked, this, [this, path = cand.path]() {
+            emit projectTriggered(path);
+        });
+        rowsLayout_->addWidget(row);
+    }
+}
+
+CurrentTaskPanel::CurrentTaskPanel(QWidget* parent) : QWidget(parent) {
+    setStyleSheet(cardFrame(QColor(kBorder)));
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(12, 10, 12, 10);
+    layout->setSpacing(8);
+
+    auto* header = new QHBoxLayout();
+    header->setSpacing(8);
+    header->addWidget(iconBadge(this, "dialog-information", QStyle::SP_MessageBoxInformation, QColor(kAccentGreen)));
+    auto* title = new QLabel("Current Task", this);
+    title->setStyleSheet(panelTitleLabel());
+    header->addWidget(title);
+    header->addStretch();
+    layout->addLayout(header);
+
+    taskValue_ = new QLabel(QStringLiteral("Idle"), this);
+    taskValue_->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 15px; font-weight: 800; border: none; background: transparent;")
+            .arg(kTextPrimary));
+    taskSub_ = new QLabel(QStringLiteral("Ready for your command"), this);
+    taskSub_->setStyleSheet(mutedLabel());
+    layout->addWidget(taskValue_);
+    layout->addWidget(taskSub_);
+    layout->addStretch();
+}
+
+void CurrentTaskPanel::setCurrentTask(const QString& title, const QString& subtitle) {
+    if (taskValue_ != nullptr) {
+        taskValue_->setText(title);
+    }
+    if (taskSub_ != nullptr) {
+        taskSub_->setText(subtitle);
+    }
+}
+
+MemoryCardPanel::MemoryCardPanel(QWidget* parent) : QWidget(parent) {
+    setStyleSheet(cardFrame(QColor(kBorder)));
+    setCursor(Qt::PointingHandCursor);
+    setToolTip(QStringLiteral("Open Knowledge Base"));
+    installEventFilter(this);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(12, 10, 12, 10);
+    layout->setSpacing(8);
+
+    auto* header = new QHBoxLayout();
+    header->setSpacing(8);
+    header->addWidget(iconBadge(this, "text-x-generic", QStyle::SP_FileIcon, QColor(kAccentPurple)));
+    auto* title = new QLabel("Memory", this);
+    title->setStyleSheet(panelTitleLabel());
+    header->addWidget(title);
+    header->addStretch();
+    layout->addLayout(header);
+
+    notesLabel_ = new QLabel(this);
+    notesLabel_->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none; background: transparent;")
+            .arg(kTextPrimary));
+    goalsLabel_ = new QLabel(this);
+    goalsLabel_->setStyleSheet(mutedLabel());
+    layout->addWidget(notesLabel_);
+    layout->addWidget(goalsLabel_);
+    layout->addStretch();
+    setMemoryInfo(0, 0);
+}
+
+void MemoryCardPanel::setMemoryInfo(int notes, int goals) {
+    if (notesLabel_ != nullptr) {
+        notesLabel_->setText(QStringLiteral("You have %1 note%2").arg(notes).arg(notes == 1 ? "" : "s"));
+    }
+    if (goalsLabel_ != nullptr) {
+        goalsLabel_->setText(QStringLiteral("%1 active goal%2").arg(goals).arg(goals == 1 ? "" : "s"));
+    }
+}
+
+bool MemoryCardPanel::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == this && event->type() == QEvent::MouseButtonRelease) {
+        emit memoryCardClicked();
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
 }

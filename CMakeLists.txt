@@ -75,6 +75,14 @@ if(CODEBEAT_BUILD_GUI)
             runtime/dashboard/browser_panel.cpp
             runtime/dashboard/brain_icon.hpp
             runtime/dashboard/brain_icon.cpp
+            runtime/dashboard/brain_orb.hpp
+            runtime/dashboard/brain_orb.cpp
+            runtime/dashboard/home_backdrop.hpp
+            runtime/dashboard/home_backdrop.cpp
+            runtime/dashboard/ring_gauge.hpp
+            runtime/dashboard/ring_gauge.cpp
+            runtime/dashboard/dock_bar.hpp
+            runtime/dashboard/dock_bar.cpp
         )
         target_link_libraries(codebeat_gui PRIVATE Qt6::Widgets Qt6::Concurrent codebeat_core)
         target_compile_definitions(codebeat_gui PRIVATE CODEBEAT_HAS_QT=1)

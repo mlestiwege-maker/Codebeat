@@ -21,6 +21,7 @@ public:
     explicit TitleBar(QWidget* parent = nullptr);
 
     QLineEdit* searchInput() const { return searchInput_; }
+    void setOwnerName(const QString& name);
     QPushButton* voicePlayButton() const { return voicePlayButton_; }
     // The "VOICE ACTIVE\nListening for wake word..." pill text label —
     // this is what MainWindow::updateVoiceModeBadge() writes into.
@@ -41,9 +42,12 @@ protected:
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
 
 private:
     QLineEdit* searchInput_{nullptr};
+    QPushButton* searchChip_{nullptr};
+    QToolButton* accountBtn_{nullptr};
     QPushButton* voicePlayButton_{nullptr};
     QLabel* voiceStatusLabel_{nullptr};
 

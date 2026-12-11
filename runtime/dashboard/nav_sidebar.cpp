@@ -21,23 +21,22 @@ struct NavItem {
 };
 
 const std::vector<NavItem>& navItems() {
+    // Order/labels match the login mockup. Chat's badge is driven live by
+    // MainWindow::pushNotification()/markNotificationsRead().
     static const std::vector<NavItem> items = {
-        {"dashboard", "AI Home", NavIcon::Home, ""},
+        {"dashboard", "Home", NavIcon::Home, ""},
         {"chat", "Chat", NavIcon::Chat, ""},
+        {"voice", "Voice Assistant", NavIcon::Mic, ""},
         {"terminal", "Terminal", NavIcon::Terminal, ""},
+        {"explorer", "File Explorer", NavIcon::FileOpen, ""},
         {"files", "Projects", NavIcon::Folder, ""},
+        {"editor", "Code Editor", NavIcon::Code, ""},
+        {"browser", "Browser", NavIcon::Globe, ""},
+        {"models", "AI Models", NavIcon::Models, ""},
         {"monitor", "System Monitor", NavIcon::Monitor, ""},
-        {"workflows", "Workflows", NavIcon::Workflows, ""},
-        {"plugins", "Plugins", NavIcon::Plugin, ""},
-        {"models", "Model Hub", NavIcon::Models, ""},
-        {"charts", "Charts", NavIcon::Monitor, ""},
         {"automation", "Automation", NavIcon::Automation, ""},
-        {"security", "Security", NavIcon::Security, ""},
-        {"memory", "Memory", NavIcon::Memory, ""},
-        {"logs", "Logs", NavIcon::Logs, ""},
-        // Badge is driven live by MainWindow::pushNotification()/markNotificationsRead(),
-        // not a fixed count — starts empty until something real happens.
-        {"notifications", "Notifications", NavIcon::Notification, ""},
+        {"plugins", "Plugins", NavIcon::Plugin, ""},
+        {"knowledge", "Knowledge Base", NavIcon::Book, ""},
         {"settings", "Settings", NavIcon::Settings, ""},
     };
     return items;
@@ -46,7 +45,7 @@ const std::vector<NavItem>& navItems() {
 }  // namespace
 
 NavSidebar::NavSidebar(QWidget* parent) : QWidget(parent) {
-    setFixedWidth(212);
+    setFixedWidth(250);
     setStyleSheet(QString("NavSidebar { background-color: %1; border-right: 1px solid %2; }")
                       .arg(kBgPanel, kBorder));
 
@@ -54,21 +53,6 @@ NavSidebar::NavSidebar(QWidget* parent) : QWidget(parent) {
     layout->setContentsMargins(10, 14, 10, 12);
     layout->setSpacing(3);
 
-    // New Chat button
-    auto* newChatBtn = new QPushButton(this);
-    newChatBtn->setFixedHeight(40);
-    newChatBtn->setCursor(Qt::PointingHandCursor);
-    newChatBtn->setText("  + New Chat");
-    newChatBtn->setStyleSheet(
-        QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; "
-                "font-family: 'Segoe UI'; font-size: 12px; font-weight: 600; text-align: left; padding-left: 12px; }"
-                "QPushButton:hover { background-color: %4; border: 1px solid %5; }")
-            .arg(kAccentCyan, "#000", kAccentCyan, "#00b8cc", kAccentCyan));
-    QObject::connect(newChatBtn, &QPushButton::clicked, this, [this]() {
-        emit newChatRequested();
-    });
-    layout->addWidget(newChatBtn);
-    layout->addSpacing(8);
 
     for (const auto& item : navItems()) {
         auto* btn = new QPushButton(this);
@@ -90,52 +74,55 @@ NavSidebar::NavSidebar(QWidget* parent) : QWidget(parent) {
         });
     }
 
-    // Conversations section
-    auto* convLabel = new QLabel("CONVERSATIONS", this);
-    convLabel->setStyleSheet(QString("color: %1; font-family: 'Monospace'; font-size: 9px; font-weight: 700; border: none; letter-spacing: 1px; margin-top: 8px;")
-                                .arg(kTextMuted));
-    layout->addWidget(convLabel);
-
-    for (const auto& group : {"Today", "Yesterday", "Previous 7 days", "Archived"}) {
-        auto* groupBtn = new QPushButton(this);
-        groupBtn->setFixedHeight(26);
-        groupBtn->setCursor(Qt::PointingHandCursor);
-        groupBtn->setText(QString("  %1").arg(group));
-        groupBtn->setStyleSheet(
-            QString("QPushButton { background-color: transparent; color: %1; border: none; border-radius: 6px; "
-                    "text-align: left; padding-left: 12px; font-family: 'Segoe UI'; font-size: 11px; }"
-                    "QPushButton:hover { background-color: #0a141c; }")
-                .arg(kTextSecondary));
-        layout->addWidget(groupBtn);
-
-        QObject::connect(groupBtn, &QPushButton::clicked, this, [this, group]() {
-            emit conversationSelected(group);
-        });
-    }
-
     layout->addStretch();
 
-    // Voice status card
+    // Voice Assistant card (mockup): waveform tile + live status + mic button.
     auto* voiceCard = new QWidget(this);
     voiceCard->setStyleSheet(cardFrame(QColor(kAccentPurple)));
-    auto* voiceLayout = new QVBoxLayout(voiceCard);
-    voiceLayout->setContentsMargins(10, 12, 10, 10);
-    voiceLayout->setSpacing(6);
-    voiceLayout->setAlignment(Qt::AlignHCenter);
+    auto* voiceLayout = new QHBoxLayout(voiceCard);
+    voiceLayout->setContentsMargins(12, 10, 12, 10);
+    voiceLayout->setSpacing(10);
 
-    auto* voiceStatusTitle = new QLabel("VOICE STATUS", voiceCard);
-    voiceStatusTitle->setAlignment(Qt::AlignHCenter);
-    voiceStatusTitle->setStyleSheet(
-        QString("color: %1; font-family: 'Monospace'; font-size: 10px; font-weight: 700; "
-                "border: none;")
-            .arg(kAccentPurple));
-    voiceLayout->addWidget(voiceStatusTitle);
+    auto* waveTile = new QLabel(voiceCard);
+    waveTile->setFixedSize(44, 44);
+    waveTile->setAlignment(Qt::AlignCenter);
+    waveTile->setPixmap(themedIcon("audio-input-microphone", QStyle::SP_MediaVolume).pixmap(22, 22));
+    waveTile->setStyleSheet(
+        QString("background-color: rgba(%1,%2,%3,42); border-radius: 12px; border: none;")
+            .arg(QColor(kAccentPurple).red())
+            .arg(QColor(kAccentPurple).green())
+            .arg(QColor(kAccentPurple).blue()));
+    voiceLayout->addWidget(waveTile, 0, Qt::AlignVCenter);
+
+    auto* voiceTexts = new QWidget(voiceCard);
+    voiceTexts->setStyleSheet("background: transparent; border: none;");
+    auto* voiceTextLayout = new QVBoxLayout(voiceTexts);
+    voiceTextLayout->setContentsMargins(0, 0, 0, 0);
+    voiceTextLayout->setSpacing(1);
+    auto* voiceTitle = new QLabel("Voice Assistant", voiceTexts);
+    voiceTitle->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; font-weight: 700; border: none; background: transparent;")
+            .arg(kAccentCyan));
+    voiceStatusLabel_ = new QLabel(QStringLiteral("● Listening"), voiceTexts);
+    voiceStatusLabel_->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; font-weight: 600; border: none; background: transparent;")
+            .arg(kAccentGreen));
+    auto* hintLabel = new QLabel("(Wake Word: Hey Codebeat)", voiceTexts);
+    hintLabel->setWordWrap(true);
+    hintLabel->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 9px; border: none; background: transparent;")
+            .arg(kTextMuted));
+    voiceTextLayout->addWidget(voiceTitle);
+    voiceTextLayout->addWidget(voiceStatusLabel_);
+    voiceTextLayout->addWidget(hintLabel);
+    voiceLayout->addWidget(voiceTexts, 1);
 
     voiceCircleButton_ = new QPushButton(voiceCard);
-    voiceCircleButton_->setFixedSize(70, 70);
+    voiceCircleButton_->setFixedSize(44, 44);
     voiceCircleButton_->setCursor(Qt::PointingHandCursor);
+    voiceCircleButton_->setToolTip(QStringLiteral("Voice command"));
     voiceCircleButton_->setIcon(themedIcon("audio-input-microphone", QStyle::SP_MediaVolume));
-    voiceCircleButton_->setIconSize(QSize(26, 26));
+    voiceCircleButton_->setIconSize(QSize(19, 19));
     // MainWindow::startVoiceCapture()/finalizeVoiceCapture() call setText()
     // on this button (it doubles as the legacy voiceButton_); keep text
     // transparent so the circle stays icon-only regardless of what it says.
@@ -143,49 +130,13 @@ NavSidebar::NavSidebar(QWidget* parent) : QWidget(parent) {
         QString("QPushButton {"
                 "  background-color: #081018;"
                 "  border: 2px solid %1;"
-                "  border-radius: 35px;"
+                "  border-radius: 22px;"
                 "  color: transparent;"
                 "}"
                 "QPushButton:hover { border: 2px solid %2; }"
                 "QPushButton:disabled { border: 2px solid #2a3540; }")
             .arg(kAccentPurple, kAccentCyan));
-    auto* voiceCircleRow = new QHBoxLayout();
-    voiceCircleRow->setAlignment(Qt::AlignHCenter);
-    voiceCircleRow->addWidget(voiceCircleButton_);
-    voiceLayout->addLayout(voiceCircleRow);
-
-    auto* listeningLabel = new QLabel("LISTENING", voiceCard);
-    listeningLabel->setAlignment(Qt::AlignHCenter);
-    listeningLabel->setStyleSheet(
-        QString("color: %1; font-family: 'Monospace'; font-size: 11px; font-weight: 700; border: none;")
-            .arg(kAccentGreen));
-    voiceLayout->addWidget(listeningLabel);
-
-    auto* hintLabel = new QLabel("Say \"Codebeat\" to activate", voiceCard);
-    hintLabel->setAlignment(Qt::AlignHCenter);
-    hintLabel->setStyleSheet(mutedLabel());
-    voiceLayout->addWidget(hintLabel);
-
-    auto* iconRow = new QHBoxLayout();
-    iconRow->setAlignment(Qt::AlignHCenter);
-    iconRow->setSpacing(10);
-    const std::vector<std::pair<QColor, QString>> miniIcons = {
-        {QColor(kAccentCyan), "audio-input-microphone"},
-        {QColor(kAccentPurple), "input-keyboard"},
-        {QColor(kAccentGreen), "audio-volume-high"},
-        {QColor(kAccentPink), "help-about"},
-    };
-    for (const auto& [tint, themeIcon] : miniIcons) {
-        auto* iconLabel = new QLabel(voiceCard);
-        iconLabel->setPixmap(themedIcon(themeIcon, QStyle::SP_MediaVolume).pixmap(14, 14));
-        iconLabel->setStyleSheet(
-            QString("background-color: rgba(%1,%2,%3,40); border-radius: 7px; border: none;")
-                .arg(tint.red())
-                .arg(tint.green())
-                .arg(tint.blue()));
-        iconRow->addWidget(iconLabel);
-    }
-    voiceLayout->addLayout(iconRow);
+    voiceLayout->addWidget(voiceCircleButton_, 0, Qt::AlignVCenter);
 
     layout->addWidget(voiceCard);
 
@@ -213,4 +164,14 @@ void NavSidebar::setActiveItem(const QString& id) {
                                        QColor(active ? kAccentCyan : kTextSecondary), 18));
         }
     }
+}
+
+void NavSidebar::setVoiceStatus(const QString& text, const QColor& color) {
+    if (voiceStatusLabel_ == nullptr) {
+        return;
+    }
+    voiceStatusLabel_->setText(QStringLiteral("● ") + text);
+    voiceStatusLabel_->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; font-weight: 600; border: none; background: transparent;")
+            .arg(color.name()));
 }

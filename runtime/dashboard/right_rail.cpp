@@ -6,12 +6,18 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLayoutItem>
+#include <QGridLayout>
+#include <QProcess>
 #include <QProgressBar>
+#include <QToolButton>
+#include <algorithm>
 #include <QScrollArea>
 #include <QStyle>
 #include <QVBoxLayout>
 #include <vector>
 
+#include "runtime/dashboard/brain_icon.hpp"
+#include "runtime/dashboard/ring_gauge.hpp"
 #include "runtime/dashboard/segmented_bar.hpp"
 #include "runtime/dashboard/sparkline.hpp"
 #include "runtime/dashboard/theme.hpp"
@@ -69,7 +75,7 @@ void addEmptyState(QVBoxLayout* layout, QWidget* parent, const QString& text) {
 }  // namespace
 
 RightRail::RightRail(QWidget* parent) : QWidget(parent) {
-    setFixedWidth(256);
+    setFixedWidth(318);
     setStyleSheet(QString("RightRail { background-color: %1; border-left: 1px solid %2; }")
                       .arg(kBgPanel, kBorder));
 
@@ -121,21 +127,33 @@ scroll_ = scroll;
             return val;
         };
 
-        monCpuValue_ = addRow("CPU");
-        monCpuSpark_ = new SparklineWidget(panel);
-        monCpuSpark_->setLineColor(QColor(kAccentGreen));
-        monCpuSpark_->setFixedHeight(28);
-        col->addWidget(monCpuSpark_);
-
-        monRamValue_ = addRow("RAM");
-        monRamBar_ = new SegmentedBar(panel);
-        monRamBar_->setFillColor(QColor(kAccentPurple));
-        col->addWidget(monRamBar_);
-
-        monDiskValue_ = addRow("Disk");
-        monDiskBar_ = new SegmentedBar(panel);
-        monDiskBar_->setFillColor(QColor(kAccentOrange));
-        col->addWidget(monDiskBar_);
+        auto* gaugeGrid = new QGridLayout();
+        gaugeGrid->setSpacing(8);
+        auto makeGaugeCell = [&](const QString& name, const QColor& color, RingGauge*& gaugeOut,
+                                 QLabel*& subOut) {
+            auto* cell = new QWidget(panel);
+            cell->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+            auto* cellLayout = new QVBoxLayout(cell);
+            cellLayout->setContentsMargins(0, 0, 0, 0);
+            cellLayout->setSpacing(1);
+            gaugeOut = new RingGauge(cell);
+            gaugeOut->setLabel(name);
+            gaugeOut->setColor(color);
+            subOut = new QLabel(QStringLiteral("—"), cell);
+            subOut->setAlignment(Qt::AlignCenter);
+            subOut->setStyleSheet(mutedLabel());
+            cellLayout->addWidget(gaugeOut, 0, Qt::AlignHCenter);
+            cellLayout->addWidget(subOut);
+            return cell;
+        };
+        gaugeGrid->addWidget(makeGaugeCell(QStringLiteral("CPU"), QColor(34, 211, 238), gaugeCpu_, subCpu_), 0, 0);
+        if (subCpu_ != nullptr) {
+            subCpu_->setVisible(false);  // no frequency in Snapshot; ring + % is enough
+        }
+        gaugeGrid->addWidget(makeGaugeCell(QStringLiteral("RAM"), QColor(167, 139, 250), gaugeRam_, subRam_), 0, 1);
+        gaugeGrid->addWidget(makeGaugeCell(QStringLiteral("GPU"), QColor(96, 165, 250), gaugeGpu_, subGpu_), 1, 0);
+        gaugeGrid->addWidget(makeGaugeCell(QStringLiteral("Disk"), QColor(226, 232, 240), gaugeDisk_, subDisk_), 1, 1);
+        col->addLayout(gaugeGrid);
 
         monNetValue_ = addRow("Network");
         monNetSpark_ = new SparklineWidget(panel);
@@ -143,12 +161,109 @@ scroll_ = scroll;
         monNetSpark_->setFixedHeight(28);
         col->addWidget(monNetSpark_);
 
-        monGpuValue_ = addRow("GPU");
-        monGpuSpark_ = new SparklineWidget(panel);
-        monGpuSpark_->setLineColor(QColor(kAccentPurple));
-        monGpuSpark_->setFixedHeight(28);
-        col->addWidget(monGpuSpark_);
+        layout->addWidget(panel);
+    }
 
+    // Running Applications (real top processes, refreshed with stats)
+    {
+        auto* panel = makePanel(content);
+        panel->setStyleSheet(cardFrame(QColor(kBorder)));
+        auto* col = new QVBoxLayout(panel);
+        col->setContentsMargins(12, 10, 12, 10);
+        col->setSpacing(8);
+        auto* header = new QHBoxLayout();
+        addHeaderTitle(header, panel, "Running Applications");
+        header->addStretch();
+        auto* viewAll = new QLabel("View all", panel);
+        viewAll->setStyleSheet(panelLinkLabel());
+        viewAll->setCursor(Qt::PointingHandCursor);
+        header->addWidget(viewAll);
+        col->addLayout(header);
+        appsLayout_ = new QVBoxLayout();
+        appsLayout_->setSpacing(8);
+        col->addLayout(appsLayout_);
+        addEmptyState(appsLayout_, panel, "Scanning processes…");
+        layout->addWidget(panel);
+        viewAllAppsLink_ = viewAll;
+        viewAll->installEventFilter(this);
+    }
+
+    // Notifications (real recent voice activity)
+    {
+        auto* panel = makePanel(content);
+        panel->setStyleSheet(cardFrame(QColor(kAccentPink)));
+        auto* col = new QVBoxLayout(panel);
+        col->setContentsMargins(12, 10, 12, 10);
+        col->setSpacing(8);
+        auto* header = new QHBoxLayout();
+        addHeaderTitle(header, panel, "Notifications");
+        header->addStretch();
+        auto* markLink = new QLabel("Mark all read ›", panel);
+        markLink->setStyleSheet(panelLinkLabel());
+        markLink->setCursor(Qt::PointingHandCursor);
+        header->addWidget(markLink);
+        col->addLayout(header);
+        notificationsLayout_ = new QVBoxLayout();
+        notificationsLayout_->setSpacing(8);
+        col->addLayout(notificationsLayout_);
+        addEmptyState(notificationsLayout_, panel, "No recent activity yet.");
+        layout->addWidget(panel);
+
+        markReadLink_ = markLink;
+        markLink->installEventFilter(this);
+        notificationsPanel_ = panel;
+    }
+
+    // Quick Tools
+    {
+        auto* panel = makePanel(content);
+        panel->setStyleSheet(cardFrame(QColor(kBorder)));
+        auto* col = new QVBoxLayout(panel);
+        col->setContentsMargins(12, 10, 12, 10);
+        col->setSpacing(8);
+        auto* header = new QHBoxLayout();
+        addHeaderTitle(header, panel, "Quick Tools");
+        col->addLayout(header);
+
+        auto* grid = new QGridLayout();
+        grid->setSpacing(8);
+        struct ToolDef {
+            QString id;
+            QString label;
+            QString icon;
+            QStyle::StandardPixmap fallback;
+        };
+        const std::vector<ToolDef> tools = {
+            {QStringLiteral("screenshot"), QStringLiteral("Screenshot"), QStringLiteral("camera-photo"), QStyle::SP_DesktopIcon},
+            {QStringLiteral("lock"), QStringLiteral("Lock Screen"), QStringLiteral("system-lock-screen"), QStyle::SP_DialogApplyButton},
+            {QStringLiteral("restart"), QStringLiteral("Restart"), QStringLiteral("system-reboot"), QStyle::SP_ComputerIcon},
+            {QStringLiteral("shutdown"), QStringLiteral("Shutdown"), QStringLiteral("system-shutdown"), QStyle::SP_ComputerIcon},
+        };
+        int idx = 0;
+        for (const auto& tool : tools) {
+            auto* btn = new QToolButton(panel);
+            btn->setCursor(Qt::PointingHandCursor);
+            btn->setIcon(themedIcon(tool.icon, tool.fallback));
+            btn->setIconSize(QSize(20, 20));
+            btn->setText(tool.label);
+            btn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+            btn->setFixedHeight(58);
+            btn->setStyleSheet(
+                QString("QToolButton {"
+                        "  background-color: rgba(56,189,248,14);"
+                        "  color: %1;"
+                        "  border: 1px solid rgba(255,255,255,22);"
+                        "  border-radius: 10px;"
+                        "  font-family: 'Segoe UI'; font-size: 9px;"
+                        "}"
+                        "QToolButton:hover { background-color: rgba(56,189,248,36); border-color: rgba(56,189,248,110); }")
+                    .arg(kTextPrimary));
+            QObject::connect(btn, &QToolButton::clicked, this, [this, id = tool.id]() {
+                emit quickToolTriggered(id);
+            });
+            grid->addWidget(btn, 0, idx++);
+        }
+        col->addLayout(grid);
         layout->addWidget(panel);
     }
 
@@ -195,32 +310,6 @@ scroll_ = scroll;
         memoryPanel_ = panel;
     }
 
-    // Notifications (real recent voice activity)
-    {
-        auto* panel = makePanel(content);
-        panel->setStyleSheet(cardFrame(QColor(kAccentPink)));
-        auto* col = new QVBoxLayout(panel);
-        col->setContentsMargins(12, 10, 12, 10);
-        col->setSpacing(8);
-        auto* header = new QHBoxLayout();
-        addHeaderTitle(header, panel, "Notifications");
-        header->addStretch();
-        auto* markLink = new QLabel("Mark all read ›", panel);
-        markLink->setStyleSheet(panelLinkLabel());
-        markLink->setCursor(Qt::PointingHandCursor);
-        header->addWidget(markLink);
-        col->addLayout(header);
-        notificationsLayout_ = new QVBoxLayout();
-        notificationsLayout_->setSpacing(8);
-        col->addLayout(notificationsLayout_);
-        addEmptyState(notificationsLayout_, panel, "No recent activity yet.");
-        layout->addWidget(panel);
-
-        markReadLink_ = markLink;
-        markLink->installEventFilter(this);
-        notificationsPanel_ = panel;
-    }
-
     layout->addStretch();
     scroll->setWidget(content);
 }
@@ -247,39 +336,168 @@ bool RightRail::eventFilter(QObject* watched, QEvent* event) {
             emit markNotificationsReadRequested();
             return true;
         }
+        if (watched == viewAllAppsLink_) {
+            emit quickToolTriggered(QStringLiteral("show processes"));
+            return true;
+        }
     }
     return QWidget::eventFilter(watched, event);
 }
 
 void RightRail::updateSystemStats(const SystemStats::Snapshot& snap) {
-    auto pushCap = [](QVector<qreal>& history, qreal value) {
-        history.push_back(value);
-        while (history.size() > 24) {
-            history.pop_front();
+    if (gaugeCpu_ != nullptr) {
+        gaugeCpu_->setPercent(snap.cpuPercent);
+    }
+    if (gaugeRam_ != nullptr) {
+        gaugeRam_->setPercent(snap.ramPercent);
+    }
+    if (subRam_ != nullptr) {
+        subRam_->setText(QStringLiteral("%1 / %2 GB").arg(snap.ramUsedGb, 0, 'f', 1).arg(snap.ramTotalGb, 0, 'f', 1));
+    }
+    if (gaugeDisk_ != nullptr) {
+        gaugeDisk_->setPercent(snap.diskPercent);
+    }
+    if (subDisk_ != nullptr) {
+        subDisk_->setText(QStringLiteral("%1 / %2 GB").arg(snap.diskUsedGb, 0, 'f', 1).arg(snap.diskTotalGb, 0, 'f', 1));
+    }
+    if (gaugeGpu_ != nullptr) {
+        if (snap.gpuAvailable) {
+            gaugeGpu_->setPercent(snap.gpuPercent);
+            if (subGpu_ != nullptr) {
+                subGpu_->setText(QStringLiteral("%1°C").arg(qRound(snap.gpuTempC)));
+            }
+        } else {
+            gaugeGpu_->setPercent(0);
+            if (subGpu_ != nullptr) {
+                subGpu_->setText(QStringLiteral("Not detected"));
+            }
         }
+    }
+
+    if (monNetValue_ != nullptr) {
+        auto fmtRate = [](double kb) {
+            return kb >= 1024.0 ? QStringLiteral("%1 MB/s").arg(kb / 1024.0, 0, 'f', 1)
+                                : QStringLiteral("%1 KB/s").arg(kb, 0, 'f', 0);
+        };
+        monNetValue_->setText(QStringLiteral("↓ %1  ↑ %2").arg(fmtRate(snap.netDownKBs), fmtRate(snap.netUpKBs)));
+    }
+    monNetHistory_.push_back(snap.netDownKBs);
+    while (monNetHistory_.size() > 24) {
+        monNetHistory_.pop_front();
+    }
+    if (monNetSpark_ != nullptr) {
+        monNetSpark_->setData(monNetHistory_);
+    }
+
+    refreshRunningApps();
+}
+
+void RightRail::refreshRunningApps() {
+    if (appsLayout_ == nullptr) {
+        return;
+    }
+    struct Acc {
+        double cpu{0};
+        qint64 rssKb{0};
+    };
+    struct KnownApp {
+        QString display;
+        QString icon;
+    };
+    static const QMap<QString, KnownApp> known = {
+        {QStringLiteral("codebeat_gui"), {QStringLiteral("Codebeat"), QString()}},
+        {QStringLiteral("code"), {QStringLiteral("Visual Studio Code"), QStringLiteral("code")}},
+        {QStringLiteral("firefox"), {QStringLiteral("Firefox"), QStringLiteral("firefox")}},
+        {QStringLiteral("spotify"), {QStringLiteral("Spotify"), QStringLiteral("spotify")}},
+        {QStringLiteral("chrome"), {QStringLiteral("Google Chrome"), QStringLiteral("google-chrome")}},
+        {QStringLiteral("chromium"), {QStringLiteral("Chromium"), QStringLiteral("chromium")}},
+        {QStringLiteral("discord"), {QStringLiteral("Discord"), QStringLiteral("discord")}},
+        {QStringLiteral("gnome-terminal"), {QStringLiteral("Terminal"), QStringLiteral("utilities-terminal")}},
+        {QStringLiteral("kitty"), {QStringLiteral("Terminal"), QStringLiteral("utilities-terminal")}},
+        {QStringLiteral("alacritty"), {QStringLiteral("Terminal"), QStringLiteral("utilities-terminal")}},
+        {QStringLiteral("konsole"), {QStringLiteral("Terminal"), QStringLiteral("utilities-terminal")}},
+        {QStringLiteral("xterm"), {QStringLiteral("Terminal"), QStringLiteral("utilities-terminal")}},
+        {QStringLiteral("soffice.bin"), {QStringLiteral("LibreOffice"), QStringLiteral("libreoffice")}},
     };
 
-    monCpuValue_->setText(QString("%1%").arg(qRound(snap.cpuPercent)));
-    pushCap(monCpuHistory_, snap.cpuPercent);
-    monCpuSpark_->setData(monCpuHistory_);
+    QMap<QString, Acc> byComm;
+    QProcess proc;
+    proc.start(QStringLiteral("ps"), {QStringLiteral("-eo"), QStringLiteral("comm=,%cpu=,rss=")});
+    if (proc.waitForFinished(1500) && proc.exitStatus() == QProcess::NormalExit) {
+        const auto lines = QString::fromUtf8(proc.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+        for (const auto& line : lines) {
+            const auto parts = line.simplified().split(' ');
+            if (parts.size() < 3) {
+                continue;
+            }
+            const QString comm = parts.at(0);
+            if (!known.contains(comm)) {
+                continue;
+            }
+            Acc& acc = byComm[comm];
+            acc.cpu += parts.at(1).toDouble();
+            acc.rssKb += parts.at(2).toLongLong();
+        }
+    }
 
-    monRamValue_->setText(QString("%1%").arg(qRound(snap.ramPercent)));
-    monRamBar_->setPercent(qRound(snap.ramPercent));
+    struct RowApp {
+        QString display;
+        QString icon;
+        double cpu;
+        qint64 rssKb;
+    };
+    QVector<RowApp> rows;
+    for (auto it = byComm.constBegin(); it != byComm.constEnd(); ++it) {
+        rows.push_back({known.value(it.key()).display, known.value(it.key()).icon, it.value().cpu, it.value().rssKb});
+    }
+    std::sort(rows.begin(), rows.end(), [](const RowApp& a, const RowApp& b) { return a.cpu > b.cpu; });
 
-    monDiskValue_->setText(QString("%1%").arg(qRound(snap.diskPercent)));
-    monDiskBar_->setPercent(qRound(snap.diskPercent));
-
-    monNetValue_->setText(
-        QString("↓ %1  ↑ %2 KB/s").arg(snap.netDownKBs, 0, 'f', 0).arg(snap.netUpKBs, 0, 'f', 0));
-    pushCap(monNetHistory_, snap.netDownKBs);
-    monNetSpark_->setData(monNetHistory_);
-
-    if (snap.gpuAvailable) {
-        monGpuValue_->setText(QString("%1°C").arg(qRound(snap.gpuTempC)));
-        pushCap(monGpuHistory_, snap.gpuPercent);
-        monGpuSpark_->setData(monGpuHistory_);
-    } else {
-        monGpuValue_->setText("n/a");
+    clearLayout(appsLayout_);
+    if (rows.isEmpty()) {
+        addEmptyState(appsLayout_, this, "No tracked apps running.");
+        return;
+    }
+    int shown = 0;
+    for (const auto& row : rows) {
+        if (shown++ >= 4) {
+            break;
+        }
+        auto* rowLayout = new QHBoxLayout();
+        rowLayout->setSpacing(8);
+        if (row.display == QStringLiteral("Codebeat")) {
+            auto* icon = new QLabel(this);
+            icon->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(18));
+            icon->setFixedSize(22, 22);
+            icon->setAlignment(Qt::AlignCenter);
+            icon->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+            rowLayout->addWidget(icon);
+        } else {
+            rowLayout->addWidget(iconBadge(this, row.icon, QStyle::SP_ComputerIcon, QColor(kAccentCyan)));
+        }
+        auto* name = new QLabel(row.display, this);
+        name->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+                .arg(kTextPrimary));
+        rowLayout->addWidget(name, 1);
+        auto* statsBox = new QWidget(this);
+        statsBox->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+        auto* statsLayout = new QVBoxLayout(statsBox);
+        statsLayout->setContentsMargins(0, 0, 0, 0);
+        statsLayout->setSpacing(0);
+        auto* cpuLabel = new QLabel(QStringLiteral("CPU %1%").arg(row.cpu, 0, 'f', 1), statsBox);
+        cpuLabel->setAlignment(Qt::AlignRight);
+        cpuLabel->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 9px; border: none; background: transparent;")
+                .arg(kTextSecondary));
+        auto* ramLabel = new QLabel(QStringLiteral("RAM %1 MB").arg(row.rssKb / 1024), statsBox);
+        ramLabel->setAlignment(Qt::AlignRight);
+        ramLabel->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 9px; border: none; background: transparent;")
+                .arg(kTextMuted));
+        statsLayout->addWidget(cpuLabel);
+        statsLayout->addWidget(ramLabel);
+        rowLayout->addWidget(statsBox);
+        appsLayout_->addLayout(rowLayout);
     }
 }
 

@@ -2,6 +2,11 @@
 
 #include <QAction>
 #include <QHBoxLayout>
+#include <QLinearGradient>
+#include <QPainter>
+#include <QPixmap>
+#include <QResizeEvent>
+#include <QTimer>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -56,15 +61,18 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
         QString("color: %1; font-family: 'Segoe UI', 'Calibri'; font-size: 16px; font-weight: 800; "
                 "border: none;")
             .arg(kTextPrimary));
-    auto* subtitle = new QLabel("AI Operating Environment", nameBox);
-    subtitle->setStyleSheet(mutedLabel());
+    auto* subtitle = new QLabel("AI OPERATING SYSTEM", nameBox);
+    subtitle->setStyleSheet(
+        QString("color: %1; font-family: 'Segoe UI'; font-size: 8px; font-weight: 600; border: none;")
+            .arg(kTextMuted));
     nameLayout->addWidget(title);
     nameLayout->addWidget(subtitle);
     layout->addWidget(nameBox);
 
     // Global search / command bar
     searchInput_ = new QLineEdit(this);
-    searchInput_->setPlaceholderText("Ask Codebeat or type a command...  (Ctrl+K)");
+    searchInput_->setPlaceholderText("Ask Codebeat or type a command...");
+    searchInput_->setTextMargins(0, 0, 76, 0);
     searchInput_->setMinimumHeight(36);
     searchInput_->setStyleSheet(
         QString("QLineEdit {"
@@ -80,6 +88,30 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
                 "QLineEdit::placeholder { color: %5; }")
             .arg(kBgInset, kTextPrimary, kBorder, kAccentCyan, kTextMuted));
     layout->addWidget(searchInput_, 1);
+
+    // "Ctrl + K" hint chip pinned inside the search pill's right edge
+    // (positioned in resizeEvent()).
+    searchChip_ = new QPushButton(QStringLiteral("Ctrl + K"), searchInput_);
+    searchChip_->setFixedHeight(22);
+    searchChip_->setCursor(Qt::PointingHandCursor);
+    searchChip_->setFocusPolicy(Qt::NoFocus);
+    searchChip_->setStyleSheet(
+        QString("QPushButton { background-color: rgba(255,255,255,14); color: %1; border: 1px solid rgba(255,255,255,42); border-radius: 6px;"
+                " font-family: 'Segoe UI'; font-size: 9px; font-weight: 600; padding: 0 8px; }"
+                "QPushButton:hover { background-color: rgba(255,255,255,30); }")
+            .arg(kTextSecondary));
+    QObject::connect(searchChip_, &QPushButton::clicked, this, [this]() {
+        searchInput_->setFocus();
+    });
+    QTimer::singleShot(0, this, [this]() {
+        if (searchChip_ != nullptr && searchInput_ != nullptr) {
+            searchChip_->adjustSize();
+            const int x = searchInput_->width() - searchChip_->width() - 10;
+            const int y = (searchInput_->height() - searchChip_->height()) / 2;
+            searchChip_->move(x, y);
+            searchChip_->raise();
+        }
+    });
 
     // Voice active pill — the colored border/background is owned by
     // voiceStatusLabel_ itself (MainWindow::updateVoiceModeBadge() sets a
@@ -123,7 +155,8 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
     // nav sidebar's mini icon row) — "face-smile-big" used to sit here and
     // it turns out that theme name resolves to a literal smiley-face icon
     // on this system, not a generic mark, which read as a bug not a feature.
-    auto* insightsBtn = makeIconButton(this, "help-about", QStyle::SP_MessageBoxInformation);
+    auto* insightsBtn = makeIconButton(this, "network-wifi-symbolic", QStyle::SP_DriveNetIcon);
+    insightsBtn->setToolTip(QStringLiteral("AI / network status"));
     layout->addWidget(insightsBtn);
 
     auto* settingsBtn = makeIconButton(this, "preferences-system", QStyle::SP_FileDialogDetailedView);
@@ -135,6 +168,7 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
 
     // Account menu
     auto* accountBtn = new QToolButton(this);
+    accountBtn_ = accountBtn;
     accountBtn->setCursor(Qt::PointingHandCursor);
     accountBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     accountBtn->setIcon(themedIcon("avatar-default", QStyle::SP_DirHomeIcon));
@@ -186,4 +220,52 @@ void TitleBar::mouseMoveEvent(QMouseEvent* event) {
 void TitleBar::mouseReleaseEvent(QMouseEvent* event) {
     dragging_ = false;
     QWidget::mouseReleaseEvent(event);
+}
+
+void TitleBar::setOwnerName(const QString& name) {
+    if (accountBtn_ == nullptr) {
+        return;
+    }
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty()) {
+        accountBtn_->setIcon(themedIcon("avatar-default", QStyle::SP_DirHomeIcon));
+        accountBtn_->setText("OWNER\nAdmin ▾");
+        return;
+    }
+    const QStringList parts = trimmed.split(' ', Qt::SkipEmptyParts);
+    QString initials;
+    if (!parts.isEmpty()) {
+        initials += parts.first().at(0).toUpper();
+    }
+    if (parts.size() > 1) {
+        initials += parts.last().at(0).toUpper();
+    }
+    QPixmap avatar(34, 34);
+    avatar.fill(Qt::transparent);
+    QPainter painter(&avatar);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    QLinearGradient grad(0, 0, 34, 34);
+    grad.setColorAt(0.0, QColor(14, 165, 233));
+    grad.setColorAt(1.0, QColor(168, 85, 247));
+    painter.setBrush(grad);
+    painter.setPen(Qt::NoPen);
+    painter.drawEllipse(1, 1, 32, 32);
+    painter.setPen(QColor(255, 255, 255));
+    painter.setFont(QFont(QStringLiteral("Segoe UI"), 12, QFont::Bold));
+    painter.drawText(QRect(0, 0, 34, 34), Qt::AlignCenter, initials);
+    painter.end();
+    accountBtn_->setIcon(QIcon(avatar));
+    accountBtn_->setIconSize(QSize(34, 34));
+    accountBtn_->setText(trimmed + "\nOwner ▾");
+}
+
+void TitleBar::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    if (searchChip_ != nullptr && searchInput_ != nullptr) {
+        searchChip_->adjustSize();
+        const int x = searchInput_->width() - searchChip_->width() - 10;
+        const int y = (searchInput_->height() - searchChip_->height()) / 2;
+        searchChip_->move(x, y);
+        searchChip_->raise();
+    }
 }

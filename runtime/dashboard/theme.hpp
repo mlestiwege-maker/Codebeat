@@ -71,6 +71,11 @@ enum class NavIcon {
     Logs,
     Notification,
     Settings,
+    Mic,
+    Code,
+    Globe,
+    Book,
+    FileOpen,
 };
 
 // Draws a crisp outline glyph in the given colour.

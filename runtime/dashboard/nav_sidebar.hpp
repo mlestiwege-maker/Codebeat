@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColor>
 #include <QMap>
 #include <QString>
 #include <QWidget>
@@ -8,6 +9,7 @@
 
 QT_BEGIN_NAMESPACE
 class QPushButton;
+class QLabel;
 QT_END_NAMESPACE
 
 // Left navigation rail: app logo, the 14 section rows (Dashboard is the
@@ -28,6 +30,9 @@ public:
     // and wires it to the existing startVoiceCapture() slot.
     QPushButton* voiceCircleButton() const { return voiceCircleButton_; }
 
+    // Voice Assistant card status line (driven by MainWindow state).
+    void setVoiceStatus(const QString& text, const QColor& color);
+
 signals:
     void navItemSelected(const QString& id);
     void newChatRequested();
@@ -38,5 +43,6 @@ private:
     QMap<QString, QString> navLabels_;
     QMap<QString, codebeat::dashboard::theme::NavIcon> navIcons_;
     QPushButton* voiceCircleButton_{nullptr};
+    QLabel* voiceStatusLabel_{nullptr};
     QString activeItem_{"dashboard"};
 };

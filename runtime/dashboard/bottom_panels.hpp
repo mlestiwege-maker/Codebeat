@@ -10,6 +10,7 @@
 
 QT_BEGIN_NAMESPACE
 class QVBoxLayout;
+class QLabel;
 QT_END_NAMESPACE
 
 // The bottom row of the dashboard: Quick Actions (each button reuses an
@@ -74,6 +75,52 @@ protected:
 private:
     QVBoxLayout* rowsLayout_{nullptr};
     QMap<QObject*, QString> clickableRows_;
+};
+
+// Mockup home bottom cards: Recent Projects (real directories by mtime),
+// Current Task (live assistant state), Memory (real counts).
+class RecentProjectsPanel final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit RecentProjectsPanel(QWidget* parent = nullptr);
+    void refreshProjects();
+
+signals:
+    void projectTriggered(const QString& path);
+
+private:
+    QVBoxLayout* rowsLayout_{nullptr};
+};
+
+class CurrentTaskPanel final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit CurrentTaskPanel(QWidget* parent = nullptr);
+    void setCurrentTask(const QString& title, const QString& subtitle);
+
+private:
+    QLabel* taskValue_{nullptr};
+    QLabel* taskSub_{nullptr};
+};
+
+class MemoryCardPanel final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit MemoryCardPanel(QWidget* parent = nullptr);
+    void setMemoryInfo(int notes, int goals);
+
+signals:
+    void memoryCardClicked();
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+    QLabel* notesLabel_{nullptr};
+    QLabel* goalsLabel_{nullptr};
 };
 
 class ModelsPanel final : public QWidget {

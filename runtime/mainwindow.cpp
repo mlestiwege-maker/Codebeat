@@ -35,6 +35,7 @@
 #include <QTextCursor>
 #include <QTabBar>
 #include <QStackedWidget>
+#include <QMessageBox>
 #include <QToolButton>
 #include <QMouseEvent>
 #include <QScrollArea>
@@ -60,6 +61,12 @@
 #include "runtime/dashboard/info_pages.hpp"
 #include "runtime/dashboard/browser_panel.hpp"
 #include "runtime/dashboard/brain_icon.hpp"
+#include "runtime/dashboard/brain_orb.hpp"
+#include "runtime/dashboard/home_backdrop.hpp"
+#include "runtime/dashboard/dock_bar.hpp"
+
+#include <pwd.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -974,6 +981,39 @@ void MainWindow::loadWakeAliases() {
                             "okay codebeat", "hello friend"}) {
         addAlias(QString::fromLatin1(def));
     }
+}
+
+QString MainWindow::ownerDisplayName() const {
+    QString fromEnv = qEnvironmentVariable("CODEBEAT_OWNER_NAME").trimmed();
+    if (fromEnv.size() >= 2 && fromEnv.startsWith('"') && fromEnv.endsWith('"')) {
+        fromEnv = fromEnv.mid(1, fromEnv.size() - 2).trimmed();
+    }
+    if (!fromEnv.isEmpty()) {
+        return fromEnv;
+    }
+    const auto profile = loadProfile();
+    for (const char* key : {"owner_name", "full_name", "name", "user_name"}) {
+        const QString v = profile.value(QString::fromLatin1(key)).toString().trimmed();
+        if (!v.isEmpty()) {
+            return v;
+        }
+    }
+    if (const passwd* pw = getpwuid(getuid())) {
+        if (pw->pw_gecos != nullptr) {
+            QString gecos = QString::fromUtf8(pw->pw_gecos).section(',', 0, 0).trimmed();
+            gecos.remove(QRegularExpression(QStringLiteral("\\s+")));
+            if (!gecos.isEmpty()) {
+                return gecos;
+            }
+        }
+    }
+    const QString user = qEnvironmentVariable("USER").trimmed();
+    if (!user.isEmpty()) {
+        QString u = user;
+        u[0] = u[0].toUpper();
+        return u;
+    }
+    return QStringLiteral("Owner");
 }
 
 QString MainWindow::resolvePythonBin() const {
@@ -1953,6 +1993,22 @@ void MainWindow::updateVoiceModeBadge() {
         : "IDENTITY OFF";
 
     const QString combinedText = QString("%1 • %2").arg(text, roleText);
+    if (navSidebar_ != nullptr) {
+        QString navText = QStringLiteral("Ready");
+        QColor navColor(158, 176, 191);
+        if (voiceCaptureInProgress_) {
+            navText = QStringLiteral("Listening");
+            navColor = QColor(74, 222, 128);
+        } else if (voice_speaking_in_progress_) {
+            navText = QStringLiteral("Speaking");
+            navColor = QColor(125, 211, 252);
+        } else if (standby_listening_enabled_) {
+            navText = QStringLiteral("Listening");
+            navColor = QColor(74, 222, 128);
+        }
+        navSidebar_->setVoiceStatus(navText, navColor);
+    }
+
     voiceModeBadge_->setText(combinedText);
     voiceModeBadge_->setStyleSheet(
         "QLabel {"
@@ -2313,6 +2369,29 @@ void MainWindow::updateAiHomeSurface() {
             .arg(bg, border)
             .arg(pulse / 2));
 
+    if (brainOrb_ != nullptr) {
+        brainOrb_->setState(stateText, QColor(stateColor));
+        const qreal level = static_cast<qreal>(std::clamp(pulse - 102, 0, 12)) / 12.0;
+        brainOrb_->setPulse(level);
+        if (currentTaskPanel_ != nullptr) {
+            QString task = QStringLiteral("Idle");
+            QString taskSub = QStringLiteral("Ready for your command");
+            if (voiceCaptureInProgress_) {
+                task = QStringLiteral("Listening");
+                taskSub = QStringLiteral("Speak now, sir");
+            } else if (voice_speaking_in_progress_) {
+                task = QStringLiteral("Speaking");
+            } else if (ollama_watcher_.isRunning() || streaming_in_progress_) {
+                task = QStringLiteral("Thinking");
+                taskSub = QStringLiteral("Working on it");
+            } else if (standby_listening_enabled_) {
+                task = QStringLiteral("Monitoring");
+                taskSub = QStringLiteral("Wake word armed");
+            }
+            currentTaskPanel_->setCurrentTask(task, taskSub);
+        }
+    }
+
     if (aiVoiceStatusValue_ != nullptr) {
         QString voiceState = "Ready";
         if (voiceCaptureInProgress_) {
@@ -2531,6 +2610,7 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
     pushNotification("Voice: " + normalized);
 
     current_send_from_voice_ = true;
+    setHeroVisible(false);  // show the conversation the reply lands in
     onSend();
 }
 
@@ -2759,6 +2839,12 @@ void MainWindow::scheduleNextStandbyCapture(int delayMs) {
         }
         startVoiceServer();
     });
+}
+
+MainWindow::~MainWindow() {
+    // Stop the streaming recognizer cleanly instead of letting Qt destroy
+    // its QProcess while the Python child is still running.
+    stopVoiceServer();
 }
 
 void MainWindow::beginUnlockedSession() {
@@ -3046,6 +3132,36 @@ void MainWindow::drainStandbyQueue() {
     }
 }
 
+void MainWindow::setHeroVisible(bool visible) {
+    if (navSidebar_ != nullptr) {
+        navSidebar_->setActiveItem(visible ? QStringLiteral("dashboard") : QStringLiteral("chat"));
+    }
+    if (heroFrame_ != nullptr) {
+        heroFrame_->setVisible(visible);
+    }
+    if (heroScroll_ != nullptr) {
+        heroScroll_->setVisible(visible);
+    }
+    // Mockup login shows only the hero: transcript/search/composer return
+    // when the user switches to Chat (or submits from the hero pill).
+    if (chatView_ != nullptr) {
+        chatView_->setVisible(!visible);
+    }
+    if (inputSection_ != nullptr) {
+        inputSection_->setVisible(!visible);
+    }
+    if (chatFrame_ != nullptr) {
+        chatFrame_->setVisible(!visible);
+    }
+    if (chatSearchRow_ != nullptr) {
+        for (int i = 0; i < chatSearchRow_->count(); ++i) {
+            if (auto* w = chatSearchRow_->itemAt(i)->widget()) {
+                w->setVisible(!visible);
+            }
+        }
+    }
+}
+
 void MainWindow::handleStandbyTranscript(const QString& rawText) {
     const auto normalized = normalizeVoiceTranscript(rawText);
 
@@ -3105,6 +3221,7 @@ void MainWindow::submitVoiceCommand(const QString& command, const QString& rawHe
         input_->setPlainText(command);
     }
     current_send_from_voice_ = true;
+    setHeroVisible(false);  // show the conversation the reply lands in
     onSend();
 }
 
@@ -4644,6 +4761,14 @@ void MainWindow::mouseReleaseEvent(QMouseEvent* event) {
     QMainWindow::mouseReleaseEvent(event);
 }
 
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    if (homeBackdrop_ != nullptr && centerCol_ != nullptr) {
+        homeBackdrop_->setGeometry(centerCol_->rect());
+        homeBackdrop_->lower();
+    }
+}
+
 void MainWindow::buildDashboardUi() {
     using namespace codebeat::dashboard::theme;
 
@@ -4663,6 +4788,7 @@ void MainWindow::buildDashboardUi() {
 
     titleBar_ = new TitleBar(central);
     outer->addWidget(titleBar_);
+    titleBar_->setOwnerName(ownerDisplayName());
 
     // statStrip_ = new StatStrip(central);
     // outer->addWidget(statStrip_);
@@ -4677,6 +4803,11 @@ void MainWindow::buildDashboardUi() {
     voiceButton_ = navSidebar_->voiceCircleButton();
 
     auto* centerCol = new QWidget(body);
+    centerCol_ = centerCol;
+    centerCol->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
+    // Fantasy landscape backdrop behind the centre column (mockup home).
+    homeBackdrop_ = new HomeBackdrop(centerCol);
+    centerCol->installEventFilter(this);  // keep backdrop sized to the column
     auto* centerLayout = new QVBoxLayout(centerCol);
     centerLayout->setContentsMargins(12, 10, 12, 10);
     centerLayout->setSpacing(10);
@@ -4734,12 +4865,26 @@ void MainWindow::buildDashboardUi() {
     tabBarRow->addWidget(workspaceSettingsBtn);
     centerLayout->addLayout(tabBarRow);
 
+    // The mockup navigates purely from the sidebar: the workspace tab strip
+    // (and its Panels/settings buttons) stays wired programmatically via
+    // setCurrentIndex() but is not drawn.
+    workspaceTabBar_->setVisible(false);
+    panelsToggleBtn->setVisible(false);
+    workspaceSettingsBtn->setVisible(false);
+
     workspaceStack_ = new QStackedWidget(centerCol);
+    workspaceStack_->setStyleSheet(QStringLiteral("QStackedWidget { background: transparent; }"));
     centerLayout->addWidget(workspaceStack_, 1);
+
+    QWidget* workflowsPageHost = nullptr;
+    QVBoxLayout* workflowsPageLayout = nullptr;
+    QWidget* pluginsPageHost = nullptr;
+    QVBoxLayout* pluginsPageLayout = nullptr;
 
     // --- AI Home page (fully functional command center + chat backend) ---
     {
         auto* chatPage = new QWidget(workspaceStack_);
+        chatPage->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
         auto* chatLayout = new QVBoxLayout(chatPage);
         chatLayout->setContentsMargins(0, 0, 0, 0);
         chatLayout->setSpacing(8);
@@ -4747,12 +4892,7 @@ void MainWindow::buildDashboardUi() {
         heroFrame_ = new QFrame(chatPage);
         heroFrame_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
         heroFrame_->setStyleSheet(
-            "QFrame {"
-            "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,"
-            "      stop:0 #081228, stop:0.45 #0b1630, stop:1 #15123a);"
-            "  border: 1.5px solid #00d8ff;"
-            "  border-radius: 14px;"
-            "}");
+            "QFrame { background: transparent; border: none; }");
         auto* heroLayout = new QVBoxLayout(heroFrame_);
         heroLayout->setContentsMargins(12, 8, 12, 8);
         heroLayout->setSpacing(6);
@@ -4761,124 +4901,204 @@ void MainWindow::buildDashboardUi() {
         heroTopRow->setSpacing(10);
 
         auto* quoteCard = new QFrame(heroFrame_);
-        quoteCard->setFixedWidth(240);
+        quoteCard->setFixedWidth(252);
         quoteCard->setStyleSheet(
             cardFrame(QColor(kAccentCyan)));
         auto* quoteLayout = new QVBoxLayout(quoteCard);
-        quoteLayout->setContentsMargins(10, 5, 10, 5);
-        quoteLayout->setSpacing(2);
-        auto* timeLabel = new QLabel(QDateTime::currentDateTime().toString("hh:mm AP · ddd, MMM d, yyyy"), quoteCard);
-        timeLabel->setStyleSheet(QString("color: %1; font-family: 'Monospace'; font-size: 10px; font-weight: 700; border: none;")
+        quoteLayout->setContentsMargins(14, 10, 14, 10);
+        quoteLayout->setSpacing(3);
+        heroClockLabel_ = new QLabel(QDateTime::currentDateTime().toString("hh:mm AP"), quoteCard);
+        heroClockLabel_->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 20px; font-weight: 800; border: none; background: transparent;")
+                .arg(kTextPrimary));
+        auto* dateLabel = new QLabel(QDateTime::currentDateTime().toString("ddd, MMM d, yyyy"), quoteCard);
+        dateLabel->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; border: none; background: transparent;")
                                   .arg(kAccentCyan));
+        auto* quoteRow = new QHBoxLayout();
+        quoteRow->setSpacing(8);
+        auto* quoteIcon = new QLabel(QStringLiteral("♪"), quoteCard);
+        quoteIcon->setFixedWidth(20);
+        quoteIcon->setStyleSheet(QString("color: %1; font-size: 18px; border: none; background: transparent;")
+                                     .arg(kAccentPurple));
         auto* quoteText = new QLabel("Big dreams require\nconsistent actions.", quoteCard);
-        quoteText->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none;")
+        quoteText->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none; background: transparent;")
                                   .arg(kTextPrimary));
-        quoteLayout->addWidget(timeLabel);
-        quoteLayout->addWidget(quoteText);
+        quoteRow->addWidget(quoteIcon, 0, Qt::AlignTop);
+        quoteRow->addWidget(quoteText, 1);
+        quoteLayout->addWidget(heroClockLabel_);
+        quoteLayout->addWidget(dateLabel);
+        quoteLayout->addSpacing(4);
+        quoteLayout->addLayout(quoteRow);
         heroTopRow->addWidget(quoteCard, 1, Qt::AlignTop);
 
         heroTopRow->addStretch(2);
 
         auto* modelsCard = new QFrame(heroFrame_);
-        modelsCard->setFixedWidth(240);
+        modelsCard->setFixedWidth(264);
         modelsCard->setStyleSheet(
             cardFrame(QColor(kAccentPurple)));
         auto* modelsLayout = new QVBoxLayout(modelsCard);
-        modelsLayout->setContentsMargins(10, 7, 10, 7);
-        modelsLayout->setSpacing(3);
-        auto* modelsTitle = new QLabel("LOCAL AI", modelsCard);
-        modelsTitle->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 700; border: none;")
+        modelsLayout->setContentsMargins(12, 9, 12, 9);
+        modelsLayout->setSpacing(4);
+        const auto modelEntries = model_router_.modelEntries();
+        bool anyModelReady = false;
+        for (const auto& e : modelEntries) {
+            anyModelReady = anyModelReady || e.available;
+        }
+        auto* modelsTitleRow = new QHBoxLayout();
+        auto* modelsTitle = new QLabel("AI MODELS", modelsCard);
+        modelsTitle->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 700; border: none; background: transparent;")
                                    .arg(kAccentCyan));
-        auto* modelsHint = new QLabel(ollama_enabled_ ? "Ollama enabled" : "Ollama disabled", modelsCard);
-        modelsHint->setStyleSheet(QString("color: %1; font-family: 'Monospace'; font-size: 10px; border: none;")
-                                  .arg(ollama_enabled_ ? kAccentGreen : kTextMuted));
-        modelsLayout->addWidget(modelsTitle);
-        modelsLayout->addWidget(modelsHint);
-        auto* modelLine = new QLabel("Local Ollama models", modelsCard);
-        modelLine->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; border: none;")
-                                 .arg(kTextSecondary));
-        modelsLayout->addWidget(modelLine);
+        auto* modelsStatus = new QLabel(anyModelReady ? "● Online" : "● Fallback", modelsCard);
+        modelsStatus->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+                .arg(anyModelReady ? kAccentGreen : kAccentOrange));
+        modelsTitleRow->addWidget(modelsTitle);
+        modelsTitleRow->addStretch();
+        modelsTitleRow->addWidget(modelsStatus);
+        modelsLayout->addLayout(modelsTitleRow);
+        int shownModels = 0;
+        for (const auto& entry : modelEntries) {
+            if (shownModels++ >= 4) {
+                break;
+            }
+            auto* row = new QPushButton(modelsCard);
+            row->setCursor(Qt::PointingHandCursor);
+            row->setStyleSheet(
+                "QPushButton { background: transparent; border: none; text-align: left; padding: 2px 0; }"
+                "QPushButton:hover { background-color: rgba(56,189,248,26); border-radius: 7px; }");
+            auto* rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(4, 1, 4, 1);
+            rowLayout->setSpacing(8);
+            auto* dot = new QLabel(entry.available ? "●" : "○", row);
+            dot->setStyleSheet(QString("color: %1; font-size: 11px; border: none; background: transparent;")
+                                   .arg(entry.available ? kAccentGreen : kTextMuted));
+            auto* textBox = new QWidget(row);
+            textBox->setStyleSheet("background: transparent; border: none;");
+            auto* textLayout = new QVBoxLayout(textBox);
+            textLayout->setContentsMargins(0, 0, 0, 0);
+            textLayout->setSpacing(0);
+            auto* nameLabel = new QLabel(entry.label, textBox);
+            nameLabel->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+                                         .arg(kTextPrimary));
+            auto* modelLabel = new QLabel(entry.model.isEmpty() ? (entry.available ? QStringLiteral("Ready") : QStringLiteral("Not configured")) : entry.model.left(30), textBox);
+            modelLabel->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 9px; border: none; background: transparent;")
+                                          .arg(kTextSecondary));
+            textLayout->addWidget(nameLabel);
+            textLayout->addWidget(modelLabel);
+            auto* chevron = new QLabel(QStringLiteral("›"), row);
+            chevron->setStyleSheet(QString("color: %1; font-size: 16px; border: none; background: transparent;")
+                                       .arg(kTextMuted));
+            rowLayout->addWidget(dot, 0, Qt::AlignTop);
+            rowLayout->addWidget(textBox, 1);
+            rowLayout->addWidget(chevron, 0, Qt::AlignVCenter);
+            QObject::connect(row, &QPushButton::clicked, this, [this]() { runQuickAction("ai status"); });
+            modelsLayout->addWidget(row);
+        }
         heroTopRow->addWidget(modelsCard, 1, Qt::AlignTop);
         heroLayout->addLayout(heroTopRow);
 
         auto* heroCore = new QWidget(heroFrame_);
         heroCore->setMaximumWidth(920);
-        auto* heroCenterRow = new QHBoxLayout(heroCore);
-        heroCenterRow->setContentsMargins(8, 0, 8, 0);
-        heroCenterRow->setSpacing(16);
+        heroCore->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
+        auto* heroCenterCol = new QVBoxLayout(heroCore);
+        heroCenterCol->setContentsMargins(8, 2, 8, 2);
+        heroCenterCol->setSpacing(4);
+        heroCenterCol->setAlignment(Qt::AlignHCenter);
 
-        auto* greetingColumn = new QVBoxLayout();
-        greetingColumn->setSpacing(4);
-        const int hour = QTime::currentTime().hour();
-        const QString greeting = (hour < 12) ? "Good morning" : (hour < 17) ? "Good afternoon" : "Good evening";
-        aiGreetingLabel_ = new QLabel(greeting + ". I'm online. What are we working on?", heroFrame_);
-        aiGreetingLabel_->setWordWrap(true);
-        // Wide enough that the headline stays on a single line instead of
-        // wrapping into a two-line block that eats the chat area below.
-        aiGreetingLabel_->setMinimumWidth(470);
-        aiGreetingLabel_->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 18px; font-weight: 800; border: none;")
-                                       .arg(kTextPrimary));
-        aiGreetingLabel_->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
-        greetingColumn->addWidget(aiGreetingLabel_);
+        // Centrepiece orb (mockup): rotating neon rings + brain mark.
+        brainOrb_ = new BrainOrb(heroCore);
+        heroCenterCol->addWidget(brainOrb_, 0, Qt::AlignHCenter);
 
-        auto* subGreeting = new QLabel("Your AI companion, developer workstation, and system controller — in one place.", heroFrame_);
-        subGreeting->setWordWrap(true);
-        subGreeting->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none;")
-                                   .arg(kTextSecondary));
-        greetingColumn->addWidget(subGreeting);
-
-        // The "Ask me anything..." prompt sits inside the greeting column so the
-        // hero needs one row less. A shorter hero means the chat transcript
-        // below keeps a usable height instead of being squashed flat.
-        auto* heroPrompt = new QPushButton(heroFrame_);
-        heroPrompt->setCursor(Qt::PointingHandCursor);
-        heroPrompt->setFixedHeight(34);
-        heroPrompt->setStyleSheet(
-            "QPushButton { background-color: rgba(5, 14, 27, 210); border: 1px solid #00d8ff; border-radius: 17px; text-align: left; }"
-            "QPushButton:hover { border: 1px solid #66efff; }");
-        auto* heroPromptLayout = new QHBoxLayout(heroPrompt);
-        heroPromptLayout->setContentsMargins(14, 4, 14, 4);
-        auto* heroPromptText = new QLabel("Ask me anything...", heroPrompt);
-        heroPromptText->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none;")
-                                      .arg(kTextMuted));
-        heroPromptLayout->addWidget(heroPromptText);
-        heroPromptLayout->addStretch();
-        auto* micHint = new QLabel("🎙", heroPrompt);
-        micHint->setStyleSheet("border: none; font-size: 13px;");
-        heroPromptLayout->addWidget(micHint);
-        greetingColumn->addWidget(heroPrompt);
-        greetingColumn->addStretch();
-        heroCenterRow->addLayout(greetingColumn, 1);
-
+        // Legacy orb frame kept (hidden) as the state/pulse driver object
+        // for updateAiHomeSurface(); BrainOrb above is the visible orb.
         aiOrbFrame_ = new QFrame(heroFrame_);
         aiOrbFrame_->setFixedSize(108, 108);
-        aiOrbFrame_->setStyleSheet(
-            "QFrame {"
-            "  background-color: rgba(8,22,40,220);"
-            "  border: 2px solid #00d8ff;"
-            "  border-radius: 54px;"
-            "}");
-        codebeat::dashboard::theme::applyNeonGlow(aiOrbFrame_, QColor("#00e5ff"), 22);
-        auto* orbLayout = new QVBoxLayout(aiOrbFrame_);
-        orbLayout->setContentsMargins(6, 6, 6, 6);
-        orbLayout->setSpacing(1);
-        auto* orbIcon = new QLabel(aiOrbFrame_);
-        orbIcon->setPixmap(codebeat::dashboard::brainicon::renderBrainPixmap(40));
-        orbIcon->setAlignment(Qt::AlignCenter);
-        orbIcon->setStyleSheet("QLabel { background: transparent; border: none; }");
-        orbLayout->addWidget(orbIcon, 1);
-        auto* orbWordmark = new QLabel("CODEBEAT", aiOrbFrame_);
-        orbWordmark->setAlignment(Qt::AlignCenter);
-        orbWordmark->setStyleSheet(QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 800; border: none;")
-                                   .arg(kTextPrimary));
-        orbLayout->addWidget(orbWordmark);
-        aiHomeStateLabel_ = new QLabel("READY", aiOrbFrame_);
-        aiHomeStateLabel_->setAlignment(Qt::AlignCenter);
-        aiHomeStateLabel_->setStyleSheet(QString("QLabel { color: %1; font-family: 'Monospace'; font-size: 9px; font-weight: 700; background: transparent; border: none; }")
-                                         .arg(kAccentCyan));
-        orbLayout->addWidget(aiHomeStateLabel_);
-        heroCenterRow->addWidget(aiOrbFrame_, 0, Qt::AlignVCenter);
-        heroLayout->addWidget(heroCore, 1, Qt::AlignHCenter);
+        aiOrbFrame_->setVisible(false);
+        aiHomeStateLabel_ = new QLabel(aiOrbFrame_);
+        aiHomeStateLabel_->setVisible(false);
+
+        auto* wordmark = new QLabel(
+            QStringLiteral("<span style='color:#eaf7ff'>CODE</span><span style='color:#38bdf8'>BEAT</span>"),
+            heroCore);
+        wordmark->setAlignment(Qt::AlignCenter);
+        wordmark->setStyleSheet(
+            "font-family: 'Segoe UI'; font-size: 36px; font-weight: 800; border: none; background: transparent;");
+        heroCenterCol->addWidget(wordmark);
+
+        auto* tagline = new QLabel(QStringLiteral("Y O U R   A I   C O M P A N I O N"), heroCore);
+        tagline->setAlignment(Qt::AlignCenter);
+        tagline->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+                .arg(kAccentCyan));
+        heroCenterCol->addWidget(tagline);
+
+        const int hour = QTime::currentTime().hour();
+        const QString greetingWord = (hour < 12) ? "Good morning" : (hour < 17) ? "Good afternoon" : "Good evening";
+        const QString firstName = ownerDisplayName().section(' ', 0, 0);
+        aiGreetingLabel_ = new QLabel(greetingWord + ", " + firstName + " 👋", heroCore);
+        aiGreetingLabel_->setAlignment(Qt::AlignCenter);
+        aiGreetingLabel_->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 20px; font-weight: 800; border: none; background: transparent;")
+                .arg(kTextPrimary));
+        heroCenterCol->addWidget(aiGreetingLabel_);
+
+        auto* subGreeting = new QLabel(
+            QStringLiteral("I'm online and ready. What would you like to do today?"), heroCore);
+        subGreeting->setAlignment(Qt::AlignCenter);
+        subGreeting->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 13px; border: none; background: transparent;")
+                .arg(kTextSecondary));
+        heroCenterCol->addWidget(subGreeting);
+
+        // Wide glowing prompt pill (mockup's "Ask me anything..." bar).
+        // Clicking it focuses the real composer below; the mic button
+        // inside starts voice capture directly.
+        // Wide glowing composer pill (mockup's "Ask me anything..." bar) —
+        // a real QLineEdit: Enter submits through the normal send path and
+        // switches to the Chat view; the mic button captures voice.
+        auto* heroPrompt = new QLineEdit(heroFrame_);
+        heroPrompt->setPlaceholderText(QStringLiteral("Ask me anything..."));
+        heroPrompt->setFixedHeight(52);
+        heroPrompt->setMinimumWidth(520);
+        heroPrompt->setMaximumWidth(680);
+        heroPrompt->setTextMargins(38, 0, 54, 0);
+        heroPrompt->setStyleSheet(
+            "QLineEdit { background-color: rgba(6, 14, 28, 215); border: 1.5px solid #00d8ff; border-radius: 26px; padding: 4px 8px;"
+            " color: #e8f6ff; font-family: 'Segoe UI'; font-size: 13px; selection-background-color: #264f78; }"
+            "QLineEdit:focus { border: 1.5px solid #66efff; background-color: rgba(10, 24, 44, 225); }"
+            "QLineEdit::placeholder { color: #7e93ad; }");
+        auto* heroPromptLayout = new QHBoxLayout(heroPrompt);
+        heroPromptLayout->setContentsMargins(14, 4, 8, 4);
+        heroPromptLayout->setSpacing(10);
+        auto* sparkle = new QLabel(QStringLiteral("✦"), heroPrompt);
+        sparkle->setStyleSheet(QString("color: %1; font-size: 16px; border: none; background: transparent;").arg(kAccentCyan));
+        heroPromptLayout->addWidget(sparkle);
+        heroPromptLayout->addStretch();
+        auto* heroMicBtn = new QPushButton(QStringLiteral("🎙"), heroPrompt);
+        heroMicBtn->setFixedSize(38, 38);
+        heroMicBtn->setCursor(Qt::PointingHandCursor);
+        heroMicBtn->setToolTip(QStringLiteral("Voice command"));
+        heroMicBtn->setStyleSheet(
+            "QPushButton { background-color: rgba(2, 132, 199, 180); color: #ffffff; border: 1px solid #38bdf8; border-radius: 19px; font-size: 15px; }"
+            "QPushButton:hover { background-color: rgba(2, 160, 220, 210); }");
+        QObject::connect(heroMicBtn, &QPushButton::clicked, this, [this]() { startVoiceCapture(); });
+        heroPromptLayout->addWidget(heroMicBtn);
+        QObject::connect(heroPrompt, &QLineEdit::returnPressed, this, [this, heroPrompt]() {
+            const QString text = heroPrompt->text().trimmed();
+            if (text.isEmpty()) {
+                return;
+            }
+            heroPrompt->clear();
+            input_->setPlainText(text);
+            setHeroVisible(false);
+            onSend();
+        });
+        heroCenterCol->addWidget(heroPrompt, 0, Qt::AlignHCenter);
+
+
+        heroLayout->addWidget(heroCore, 0, Qt::AlignHCenter);
+
 
         auto* statusRow = new QHBoxLayout();
         statusRow->setSpacing(8);
@@ -4896,6 +5116,7 @@ void MainWindow::buildDashboardUi() {
                                     .arg(kTextPrimary));
             chipLayout->addWidget(t);
             chipLayout->addWidget(valueOut);
+            chip->setVisible(false);  // values still update; mockup hero has no status chips
             statusRow->addWidget(chip);
         };
         makeStatusChip("Voice", aiVoiceStatusValue_);
@@ -4905,52 +5126,40 @@ void MainWindow::buildDashboardUi() {
 
         auto* heroActions = new QHBoxLayout();
         heroActions->setSpacing(10);
-        auto makeHeroBtn = [&](const QString& text, const QString& style) {
+        heroActions->setAlignment(Qt::AlignHCenter);
+        auto makeChip = [&](const QString& text, const QString& command) {
             auto* btn = new QPushButton(text, heroFrame_);
             btn->setCursor(Qt::PointingHandCursor);
-            btn->setMinimumHeight(34);
-            btn->setStyleSheet(style);
+            btn->setMinimumHeight(38);
+            btn->setMinimumWidth(118);
+            btn->setStyleSheet(
+                "QPushButton { background-color: rgba(8, 18, 36, 205); color: #cfe8ff; border: 1px solid rgba(56,189,248,90); border-radius: 19px; padding: 6px 16px; font-family: 'Segoe UI'; font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover { border-color: #38bdf8; color: #ffffff; background-color: rgba(14, 42, 72, 220); }");
+            QObject::connect(btn, &QPushButton::clicked, this, [this, command]() {
+                if (command == QStringLiteral("__search__")) {
+                    titleBar_->searchInput()->setFocus();
+                } else if (command == QStringLiteral("__workflows__")) {
+                    workspaceTabBar_->setCurrentIndex(5);
+                } else if (command == QStringLiteral("__openapp__")) {
+                    input_->setPlainText(QStringLiteral("open "));
+                    input_->setFocus();
+                } else if (command == QStringLiteral("__system__")) {
+                    workspaceTabBar_->setCurrentIndex(4);
+                } else {
+                    runQuickAction(command);
+                }
+            });
             heroActions->addWidget(btn);
             return btn;
         };
 
-        auto* talkBtn = makeHeroBtn(
-            "🎙 Talk to Codebeat",
-            QString("QPushButton { background-color: %1; color: #fff; border: none; border-radius: 8px; padding: 7px 12px; "
-                    "font-family: 'Segoe UI'; font-size: 12px; font-weight: 700; }"
-                    "QPushButton:hover { background-color: #19bde4; }")
-                .arg(kAccentCyan));
-        auto* terminalBtn = makeHeroBtn(
-            "Open Terminal",
-            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 7px 12px; "
-                    "font-family: 'Segoe UI'; font-size: 12px; }"
-                    "QPushButton:hover { border: 1px solid %4; }")
-                .arg(kBgInset, kTextPrimary, kBorder, kAccentCyan));
-        auto* codeBtn = makeHeroBtn(
-            "Start Coding",
-            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 7px 12px; "
-                    "font-family: 'Segoe UI'; font-size: 12px; }"
-                    "QPushButton:hover { border: 1px solid %4; }")
-                .arg(kBgInset, kTextPrimary, kBorder, kAccentPurple));
-        auto* snapshotBtn = makeHeroBtn(
-            "System Snapshot",
-            QString("QPushButton { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 7px 12px; "
-                    "font-family: 'Segoe UI'; font-size: 12px; }"
-                    "QPushButton:hover { border: 1px solid %4; }")
-                .arg(kBgInset, kTextPrimary, kBorder, kAccentGreen));
+        makeChip(QStringLiteral("💻  Code"), QStringLiteral("open vs code"));
+        makeChip(QStringLiteral("🔍  Search"), QStringLiteral("__search__"));
+        makeChip(QStringLiteral("🔀  Workflows"), QStringLiteral("__workflows__"));
+        makeChip(QStringLiteral("📦  Open App"), QStringLiteral("__openapp__"));
+        makeChip(QStringLiteral("⚙️  System"), QStringLiteral("__system__"));
         heroLayout->addLayout(heroActions);
 
-
-        QObject::connect(talkBtn, &QPushButton::clicked, this, [this]() { startVoiceCapture(); });
-        QObject::connect(terminalBtn, &QPushButton::clicked, this, [this]() {
-            if (!focusEmbeddedTerminal()) {
-                runQuickAction("open terminal");
-            }
-        });
-        QObject::connect(codeBtn, &QPushButton::clicked, this,
-                         [this]() { runQuickAction("open vs code"); });
-QObject::connect(snapshotBtn, &QPushButton::clicked, this,
-                          [this]() { runQuickAction("status"); });
 
         // The hero lives inside a scroll area: on a short window it keeps its
         // natural height and scrolls instead of collapsing into overlapping
@@ -4961,12 +5170,12 @@ QObject::connect(snapshotBtn, &QPushButton::clicked, this,
         heroScroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         heroScroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         heroScroll_->setMinimumHeight(150);
-        heroScroll_->setMaximumHeight(320);
+        heroScroll_->setMaximumHeight(680);
         heroScroll_->setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
             "QScrollArea > QWidget > QWidget { background: transparent; }");
         heroScroll_->setWidget(heroFrame_);
-        chatLayout->addWidget(heroScroll_);
+        chatLayout->addWidget(heroScroll_, 2);
 
         auto* searchRow = new QHBoxLayout();
         searchRow->setSpacing(8);
@@ -5007,6 +5216,7 @@ QObject::connect(snapshotBtn, &QPushButton::clicked, this,
                 .arg(kBgInset, kTextSecondary, kBorder, kAccentPurple));
         searchRow->addWidget(detailedBtn);
         chatLayout->addLayout(searchRow);
+        chatSearchRow_ = searchRow;
 
         QObject::connect(chatSearchInput_, &QLineEdit::textChanged, this,
                          [this](const QString& q) { applyChatSearch(q); });
@@ -5016,11 +5226,12 @@ QObject::connect(snapshotBtn, &QPushButton::clicked, this,
                          [this]() { runQuickAction("mode detailed"); });
 
         auto* chatFrame = new QFrame(chatPage);
+        chatFrame_ = chatFrame;
         chatFrame->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         chatFrame->setStyleSheet(
             "QFrame {"
-            "  background-color: #0a0e14;"
-            "  border: 1px solid #1a2332;"
+            "  background-color: rgba(7, 11, 20, 205);"
+            "  border: 1px solid rgba(56,189,248,45);"
             "  border-radius: 16px;"
             "}");
         codebeat::dashboard::theme::applyNeonGlow(chatFrame, QColor("#00e5ff"), 14);
@@ -5032,7 +5243,7 @@ QObject::connect(snapshotBtn, &QPushButton::clicked, this,
         chatView_->setReadOnly(true);
         chatView_->setStyleSheet(
             "QTextEdit {"
-            "  background-color: #0a0e14;"
+            "  background-color: rgba(7, 11, 20, 165);"
             "  color: #d4d4d8;"
             "  border: none;"
             "  font-family: 'Segoe UI', 'Calibri', 'Arial';"
@@ -5048,39 +5259,13 @@ QObject::connect(snapshotBtn, &QPushButton::clicked, this,
             "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }");
         chatFrameLayout->addWidget(chatView_, 1);
 
-        // Welcome screen
-        chatView_->append("<div style='text-align: center; padding: 60px 20px;'>");
-        chatView_->append("<h1 style='color: #00e5ff; font-size: 32px; font-weight: 800; margin-bottom: 8px;'>Codebeat</h1>");
-        chatView_->append("<p style='color: #8aa0b4; font-size: 14px; margin-bottom: 40px;'>Your personal AI workstation</p>");
-        chatView_->append("<p style='color: #e6edf3; font-size: 16px; margin-bottom: 30px;'>Good to see you. What are we working on today?</p>");
-        chatView_->append("<div style='display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; max-width: 600px; margin: 0 auto;'>");
-        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
-        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>💻</div>");
-        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>Write Code</div>");
-        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Help me implement a feature</div>");
-        chatView_->append("</div>");
-        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
-        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>🔍</div>");
-        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>Explore an Idea</div>");
-        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Help me plan a new app</div>");
-        chatView_->append("</div>");
-        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
-        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>🖥️</div>");
-        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>System Control</div>");
-        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Check my system status</div>");
-        chatView_->append("</div>");
-        chatView_->append("<div style='background-color: #111826; border: 1px solid #1e2a3a; border-radius: 12px; padding: 16px; width: 180px; cursor: pointer;'>");
-        chatView_->append("<div style='font-size: 24px; margin-bottom: 8px;'>📚</div>");
-        chatView_->append("<div style='color: #e6edf3; font-weight: 600; font-size: 13px;'>Learn Something</div>");
-        chatView_->append("<div style='color: #8aa0b4; font-size: 11px;'>Explain how things work</div>");
-        chatView_->append("</div>");
-        chatView_->append("</div>");
-        chatView_->append("</div>");
+        // Compact welcome line — the hero above carries the branding now.
+        chatView_->append("<p style='text-align: center; color: #8aa0b4; font-size: 13px; padding: 18px 20px;'>Ask me anything below, or tap 🎙 and say it out loud.</p>");
 
         // Keep the transcript readable: the output area never shrinks below a
         // usable size, and the composer row always stays visible below it.
-        chatView_->setMinimumHeight(120);
-        chatFrame->setMinimumHeight(190);
+        chatView_->setMinimumHeight(48);
+        chatFrame->setMinimumHeight(118);
 
         // Auto-follow the tail: without this the transcript keeps its old
         // scroll position while new lines are appended, so a reply to the
@@ -5103,37 +5288,38 @@ QObject::connect(snapshotBtn, &QPushButton::clicked, this,
         });
 
 auto* inputSection = new QFrame(chatFrame);
-        inputSection->setStyleSheet(QString("QFrame { background-color: #0a0f18; border-top: 1px solid %1; }")
-                                          .arg(kBorder));
+        inputSection_ = inputSection;
+        inputSection->setStyleSheet(QStringLiteral("QFrame { background: transparent; border: none; }"));
         auto* inputLayout = new QHBoxLayout(inputSection);
         inputLayout->setContentsMargins(14, 10, 14, 10);
         inputLayout->setSpacing(8);
 
         input_ = new QTextEdit(inputSection);
-        input_->setPlaceholderText("Ask Codebeat anything... (Enter to send, Shift+Enter for newline)");
-        input_->setMinimumHeight(40);
-        input_->setMaximumHeight(120);
+        input_->setPlaceholderText("Ask me anything...");
+        input_->setMinimumHeight(52);
+        input_->setMaximumHeight(96);
         input_->setStyleSheet(
             QString("QTextEdit {"
-                    "  background-color: #111826;"
+                    "  background-color: rgba(9, 17, 30, 228);"
                     "  color: %1;"
-                    "  border: 1px solid %2;"
-                    "  border-radius: 10px;"
-                    "  padding: 8px 16px;"
+                    "  border: 1.5px solid rgba(56,189,248,120);"
+                    "  border-radius: 26px;"
+                    "  padding: 8px 20px;"
                     "  font-family: 'Segoe UI';"
                     "  font-size: 14px;"
                     "}"
-                    "QTextEdit:focus { border: 1px solid %3; }")
-                .arg(kTextPrimary, kBorder, kAccentCyan));
+                    "QTextEdit:focus { border: 1.5px solid #00d8ff; }")
+                .arg(kTextPrimary));
         inputLayout->addWidget(input_, 1);
 
-        auto* voiceBtn = new QPushButton("🎙 VOICE", inputSection);
-        voiceBtn->setFixedWidth(100);
-        voiceBtn->setMinimumHeight(38);
+        auto* voiceBtn = new QPushButton(QStringLiteral("🎙"), inputSection);
+        voiceBtn->setFixedSize(48, 48);
+        voiceBtn->setCursor(Qt::PointingHandCursor);
+        voiceBtn->setToolTip(QStringLiteral("Voice command"));
         voiceBtn->setStyleSheet(
-            "QPushButton { background-color: #0f7f54; color: #fff; border: 1px solid #34d399; border-radius: 10px; "
-            "font-family: 'Monospace'; font-weight: bold; font-size: 11px; padding: 0 10px; }"
-            "QPushButton:hover { background-color: #149b66; border-color: #6ee7b7; }");
+            "QPushButton { background-color: rgba(2, 132, 199, 205); color: #fff; border: 1.5px solid #38bdf8; border-radius: 24px; font-size: 17px; }"
+            "QPushButton:hover { background-color: rgba(2, 160, 220, 220); }"
+            "QPushButton:disabled { background-color: rgba(30,41,59,200); border-color: #475569; }");
         inputLayout->addWidget(voiceBtn);
 
         auto* recBtn = new QPushButton("\U0001F534 REC", inputSection);
@@ -5144,6 +5330,7 @@ auto* inputSection = new QFrame(chatFrame);
             "font-family: 'Monospace'; font-weight: bold; font-size: 11px; padding: 0 10px; }"
             "QPushButton:hover { background-color: #991b1b; border-color: #fca5a5; }");
         inputLayout->addWidget(recBtn);
+        recBtn->setVisible(false);  // legacy fixed-window recorder; VOICE button supersedes it
         QObject::connect(recBtn, &QPushButton::clicked, this, [this, recBtn]() {
             recBtn->setText("... REC");
             recBtn->setEnabled(false);
@@ -5164,12 +5351,13 @@ auto* inputSection = new QFrame(chatFrame);
             }
         });
 
-        auto* sendBtn = new QPushButton("▶ SEND", inputSection);
-        sendBtn->setFixedWidth(90);
-        sendBtn->setMinimumHeight(38);
+        auto* sendBtn = new QPushButton(QStringLiteral("↑"), inputSection);
+        sendBtn->setFixedSize(48, 48);
+        sendBtn->setCursor(Qt::PointingHandCursor);
+        sendBtn->setToolTip(QStringLiteral("Send"));
         sendBtn->setStyleSheet(
-            QString("QPushButton { background-color: %1; color: #fff; border: none; border-radius: 8px; "
-                    "font-family: 'Monospace'; font-weight: bold; font-size: 12px; }"
+            QString("QPushButton { background-color: %1; color: #fff; border: 1.5px solid #38bdf8; border-radius: 24px; "
+                    "font-family: 'Segoe UI'; font-weight: bold; font-size: 18px; }"
                     "QPushButton:hover { background-color: %2; }")
                 .arg(kAccentCyan, "#19bde4"));
         inputLayout->addWidget(sendBtn);
@@ -5184,6 +5372,7 @@ auto* inputSection = new QFrame(chatFrame);
                     "QPushButton:hover { border: 1px solid %4; background-color: #1a2a3a; }")
                 .arg(kBgInset, kTextPrimary, kBorder, kAccentPurple));
         inputLayout->addWidget(chartsBtn);
+        chartsBtn->setVisible(false);  // Charts page stays reachable from the sidebar/dock
 
         chatFrameLayout->addWidget(inputSection);
         chatLayout->addWidget(chatFrame, 1);
@@ -5194,7 +5383,7 @@ auto* inputSection = new QFrame(chatFrame);
         QObject::connect(chartsBtn, &QPushButton::clicked, this, [this]() {
             workspaceTabBar_->setCurrentIndex(chartsTabIndex_);
         });
-        QObject::connect(heroPrompt, &QPushButton::clicked, this, [this]() { input_->setFocus(); });
+        // (heroPrompt is now a real QLineEdit composer — see hero block.)
 
         workspaceStack_->addWidget(chatPage);  // index 0
     }
@@ -5266,8 +5455,15 @@ auto* inputSection = new QFrame(chatFrame);
     monitorPanel_ = new MonitorPanel(workspaceStack_);
     workspaceStack_->addWidget(monitorPanel_);  // index 4
 
-    workspaceStack_->addWidget(
-        makeComingSoonPage("Workflows are managed in the panel at the bottom of the Dashboard."));  // index 5
+    {
+        auto* page = new QFrame(workspaceStack_);
+        page->setStyleSheet(cardFrame(QColor(kBorder)));
+        auto* pageLayout = new QVBoxLayout(page);
+        pageLayout->setContentsMargins(14, 12, 14, 12);
+        workflowsPageHost = page;
+        workflowsPageLayout = pageLayout;
+        workspaceStack_->addWidget(page);  // index 5 (Workflows)
+    }
 
     browserPanel_ = new BrowserPanel(workspaceStack_);
     browserTabIndex_ = workspaceStack_->count();
@@ -5309,7 +5505,15 @@ auto* inputSection = new QFrame(chatFrame);
         }
     });
 
-    workspaceStack_->addWidget(makeComingSoonPage("Add a new tab — coming soon"));  // index 8
+    {
+        auto* page = new QFrame(workspaceStack_);
+        page->setStyleSheet(cardFrame(QColor(kBorder)));
+        auto* pageLayout = new QVBoxLayout(page);
+        pageLayout->setContentsMargins(14, 12, 14, 12);
+        pluginsPageHost = page;
+        pluginsPageLayout = pageLayout;
+        workspaceStack_->addWidget(page);  // index 8 (Plugins / AI Models)
+    }
 
     securityPage_ = new SecurityPage(workspaceStack_);
     securityPageIndex_ = workspaceStack_->count();
@@ -5330,33 +5534,54 @@ auto* inputSection = new QFrame(chatFrame);
             chartsPanel_->refreshCharts();
         }
     });
-    workspaceTabBar_->setCurrentIndex(0);  // Chat tab active by default — the app's main functional view
-    if (heroFrame_ != nullptr) {
-        heroFrame_->hide();
-        if (heroScroll_ != nullptr) heroScroll_->hide();
-    }
+    workspaceTabBar_->setCurrentIndex(0);  // AI Home hero is the landing view (mockup login screen)
+    setHeroVisible(true);
 
     auto* quickActions = new QuickActionsPanel(centerCol);
-    auto* workflowsBottom = new WorkflowsPanel(centerCol);
-    auto* pluginsBottom = new PluginsPanel(centerCol);
-    auto* modelsBottom = new ModelsPanel(centerCol);
+    recentProjectsPanel_ = new RecentProjectsPanel(centerCol);
+    currentTaskPanel_ = new CurrentTaskPanel(centerCol);
+    memoryCardPanel_ = new MemoryCardPanel(centerCol);
+
+    // Workflows / Plugins / AI Models live on their nav pages now; the
+    // bottom row is the mockup's four home cards.
+    auto* workflowsBottom = new WorkflowsPanel(workflowsPageHost);
+    if (workflowsPageLayout != nullptr) {
+        workflowsPageLayout->addWidget(workflowsBottom);
+        workflowsPageLayout->addStretch();
+    }
+    auto* pluginsBottom = new PluginsPanel(pluginsPageHost);
+    auto* modelsBottom = new ModelsPanel(pluginsPageHost);
     pluginsBottom->setPlugins(pluginCommandsSnapshot());
     modelsBottom->setModels(aiModelEntries());
+    if (pluginsPageLayout != nullptr) {
+        pluginsPageLayout->addWidget(pluginsBottom, 1);
+        pluginsPageLayout->addWidget(modelsBottom, 1);
+    }
+
     auto* bottomRow = new QHBoxLayout();
     bottomRow->setSpacing(10);
+    bottomRow->addWidget(recentProjectsPanel_, 1);
     bottomRow->addWidget(quickActions, 1);
-    bottomRow->addWidget(workflowsBottom, 1);
-    bottomRow->addWidget(pluginsBottom, 1);
-    bottomRow->addWidget(modelsBottom, 1);
+    bottomRow->addWidget(currentTaskPanel_, 1);
+    bottomRow->addWidget(memoryCardPanel_, 1);
     centerLayout->addLayout(bottomRow);
+
+    QObject::connect(recentProjectsPanel_, &RecentProjectsPanel::projectTriggered, this,
+                      [this](const QString& path) {
+                          pushNotification("Project opened: " + QFileInfo(path).fileName());
+                          runQuickAction("open project file " + path);
+                      });
+    QObject::connect(memoryCardPanel_, &MemoryCardPanel::memoryCardClicked, this, [this]() {
+        rightRail_->scrollToMemory();
+    });
 
     // Hiding the panels frees their whole height for the workspace, which is
     // where the chat transcript lives.
-    QObject::connect(panelsToggleBtn, &QToolButton::toggled, this, [=](bool visible) {
+    QObject::connect(panelsToggleBtn, &QToolButton::toggled, this, [this, quickActions](bool visible) {
+        recentProjectsPanel_->setVisible(visible);
         quickActions->setVisible(visible);
-        workflowsBottom->setVisible(visible);
-        pluginsBottom->setVisible(visible);
-        modelsBottom->setVisible(visible);
+        currentTaskPanel_->setVisible(visible);
+        memoryCardPanel_->setVisible(visible);
     });
 
     bodyLayout->addWidget(centerCol, 1);
@@ -5367,6 +5592,35 @@ auto* inputSection = new QFrame(chatFrame);
 
     dashboardStatusBar_ = new DashboardStatusBar(central);
     outer->addWidget(dashboardStatusBar_);
+    dashboardStatusBar_->setVisible(false);  // badges still update; the dock replaces it visually
+
+    dockBar_ = new DockBar(central);
+    outer->addWidget(dockBar_);
+    QObject::connect(dockBar_, &DockBar::actionRequested, this, [this](const QString& id) {
+        if (id == QStringLiteral("home")) {
+            navSidebar_->setActiveItem(QStringLiteral("dashboard"));
+            workspaceTabBar_->setCurrentIndex(0);
+            setHeroVisible(true);
+        } else if (id == QStringLiteral("search")) {
+            titleBar_->searchInput()->setFocus();
+        } else if (id == QStringLiteral("files")) {
+            navSidebar_->setActiveItem(QStringLiteral("explorer"));
+            workspaceTabBar_->setCurrentIndex(3);
+        } else if (id == QStringLiteral("code")) {
+            runQuickAction("open vs code");
+        } else if (id == QStringLiteral("firefox")) {
+            runQuickAction("open firefox");
+        } else if (id == QStringLiteral("music")) {
+            runQuickAction("open spotify");
+        } else if (id == QStringLiteral("terminal")) {
+            workspaceTabBar_->setCurrentIndex(1);
+            focusEmbeddedTerminal();
+        } else if (id == QStringLiteral("voice")) {
+            startVoiceCapture();
+        } else if (id == QStringLiteral("notifications")) {
+            rightRail_->scrollToNotifications();
+        }
+    });
     heardQueueBadge_ = dashboardStatusBar_->heardQueueLabel();
     autoRefreshBadge_ = dashboardStatusBar_->autoRefreshLabel();
     voiceModeBadge_ = titleBar_->voiceStatusLabel();
@@ -5410,29 +5664,31 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         chatView_->clear();
         chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ NEW CHAT]</span>");
         chatView_->append("<span style='color: #00ffff;'>New conversation started. What would you like to work on?</span>");
-        if (heroFrame_ != nullptr) {
-            heroFrame_->hide();
-        if (heroScroll_ != nullptr) heroScroll_->hide();
-            if (heroScroll_ != nullptr) heroScroll_->hide();
-        }
+        setHeroVisible(false);
         workspaceTabBar_->setCurrentIndex(0);
         saveChat();
     });
 
     QObject::connect(navSidebar_, &NavSidebar::conversationSelected, this, [this](const QString& group) {
         loadChat();
-        if (heroFrame_ != nullptr) {
-            heroFrame_->hide();
-        if (heroScroll_ != nullptr) heroScroll_->hide();
-            if (heroScroll_ != nullptr) heroScroll_->hide();
-        }
+        setHeroVisible(false);
         workspaceTabBar_->setCurrentIndex(0);
     });
 
     QObject::connect(navSidebar_, &NavSidebar::navItemSelected, this, [this](const QString& id) {
+        if (id == QStringLiteral("voice")) {
+            startVoiceCapture();
+            return;
+        }
+        if (id == QStringLiteral("knowledge")) {
+            workspaceTabBar_->setCurrentIndex(0);
+            rightRail_->scrollToMemory();
+            return;
+        }
         static const QMap<QString, int> tabForNav = {
-            {"dashboard", 0}, {"chat", 0}, {"terminal", 1}, {"files", 3}, {"monitor", 4},
-            {"workflows", 5}, {"automation", 5}, {"plugins", 0}, {"models", 0}, {"charts", 7},
+            {"dashboard", 0}, {"chat", 0}, {"terminal", 1}, {"explorer", 3}, {"files", 3},
+            {"editor", 2}, {"browser", 6}, {"monitor", 4}, {"workflows", 5}, {"automation", 5},
+            {"plugins", 8}, {"models", 8}, {"charts", 7},
         };
         if (tabForNav.contains(id)) {
             workspaceTabBar_->setCurrentIndex(tabForNav.value(id));
@@ -5440,13 +5696,10 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
                 // Put the caret in the shell so the user can type right away.
                 focusEmbeddedTerminal();
             }
-            if (id == "chat" && heroFrame_ != nullptr) {
-                heroFrame_->hide();
-        if (heroScroll_ != nullptr) heroScroll_->hide();
-            if (heroScroll_ != nullptr) heroScroll_->hide();
-            } else if (id == "dashboard" && heroFrame_ != nullptr) {
-                heroFrame_->show();
-            if (heroScroll_ != nullptr) heroScroll_->show();
+            if (id == QStringLiteral("chat")) {
+                setHeroVisible(false);
+            } else if (id == QStringLiteral("dashboard")) {
+                setHeroVisible(true);
             }
             return;
         }
@@ -5531,6 +5784,27 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         rightRail_->setNotifications(recentNotifications());
     });
 
+    QObject::connect(rightRail_, &RightRail::quickToolTriggered, this, [this](const QString& id) {
+        if (id == QStringLiteral("screenshot")) {
+            runQuickAction("take screenshot");
+        } else if (id == QStringLiteral("lock")) {
+            runQuickAction("lock");
+        } else if (id == QStringLiteral("show processes")) {
+            runQuickAction("show running processes");
+        } else if (id == QStringLiteral("restart") || id == QStringLiteral("shutdown")) {
+            const QString verb = (id == QStringLiteral("restart")) ? QStringLiteral("Restart") : QStringLiteral("Shut down");
+            const auto answer = QMessageBox::question(
+                this, verb + QStringLiteral(" Codebeat"),
+                QStringLiteral("Really %1 this computer now? Unsaved work will be lost.").arg(verb.toLower()),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (answer == QMessageBox::Yes) {
+                QProcess::startDetached(QStringLiteral("systemctl"),
+                                        {id == QStringLiteral("restart") ? QStringLiteral("reboot")
+                                                                         : QStringLiteral("poweroff")});
+            }
+        }
+    });
+
     QObject::connect(titleBar_, &TitleBar::bellClicked, this, [this]() {
         navSidebar_->setActiveItem("notifications");
         rightRail_->scrollToNotifications();
@@ -5592,6 +5866,9 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
 }
 
 void MainWindow::refreshDashboardData() {
+    if (heroClockLabel_ != nullptr) {
+        heroClockLabel_->setText(QDateTime::currentDateTime().toString("hh:mm AP"));
+    }
     const auto snap = systemStats_->sample();
 if (statStrip_ != nullptr) {
         statStrip_->updateStats(snap);
@@ -5603,6 +5880,13 @@ if (statStrip_ != nullptr) {
     rightRail_->setTasks(reminderSummaries());
     rightRail_->setMemoryFacts(recentLearnedFacts());
     rightRail_->setNotifications(recentNotifications());
+    if (recentProjectsPanel_ != nullptr) {
+        recentProjectsPanel_->refreshProjects();
+    }
+    if (memoryCardPanel_ != nullptr) {
+        memoryCardPanel_->setMemoryInfo(recentLearnedFacts(200).size(),
+                                        loadProfile().value(QStringLiteral("goals")).toArray().size());
+    }
     updateAiHomeSurface();
 }
 
@@ -5715,7 +5999,7 @@ void MainWindow::pushNotification(const QString& text) {
     }
     if (navSidebar_ != nullptr) {
         const int unread = static_cast<int>(notifications_.size()) - notificationsReadMark_;
-        navSidebar_->setBadge("notifications", unread > 0 ? QString::number(unread) : QString());
+        navSidebar_->setBadge("chat", unread > 0 ? QString::number(unread) : QString());
     }
     if (rightRail_ != nullptr) {
         rightRail_->setNotifications(recentNotifications());
@@ -5735,7 +6019,7 @@ void MainWindow::markNotificationsRead() {
     heardQueueReadMark_ = heard_queue_.size();
     notificationsReadMark_ = notifications_.size();
     if (navSidebar_ != nullptr) {
-        navSidebar_->setBadge("notifications", QString());
+        navSidebar_->setBadge("chat", QString());
     }
 }
 
@@ -5768,6 +6052,10 @@ QList<codebeat::ai::ModelRouter::ModelEntry> MainWindow::aiModelEntries() const 
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == centerCol_ && event->type() == QEvent::Resize && homeBackdrop_ != nullptr) {
+        homeBackdrop_->setGeometry(centerCol_->rect());
+        homeBackdrop_->lower();
+    }
     if (watched == input_ && event->type() == QEvent::KeyPress) {
         auto* keyEvent = static_cast<QKeyEvent*>(event);
         if (keyEvent->key() == Qt::Key_Return && !(keyEvent->modifiers() & Qt::ShiftModifier)) {
