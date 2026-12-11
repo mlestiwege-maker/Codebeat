@@ -16,6 +16,7 @@ Codebeat is a local, privacy-first AI assistant built from scratch in C++20 with
 - Persistent personal memory (short-term, long-term, preferences) and knowledge corpus
 - Plugin system (JSON command plugins)
 - System tray, background standby listener daemon, and autostart support
+- **Android companion app** (`android/`): installable APK that pairs with the PC over your LAN (Settings ▸ Phone Companion) for synced chats and PC-Whisper voice input — see `android/README.md`
 
 ## Quick Start
 

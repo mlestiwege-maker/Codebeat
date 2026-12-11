@@ -1,0 +1,419 @@
+#include "companion_client.hpp"
+
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkReply>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QTextDocument>
+#include <QTimer>
+#include <QUrl>
+
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+#include <QCoreApplication>
+#include <QMediaFormat>
+#include <QMediaRecorder>
+#include <QPermission>
+#endif
+
+CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    // Qt 6.10 QMediaRecorder always records from the default audio input
+    // (the old setAudioInput(QAudioInput*) API was removed).
+    recorder_ = new QMediaRecorder(this);
+    // Android's MediaRecorder has no WAV output; MPEG4/AAC is universally
+    // supported there and PC-side Whisper (ffmpeg) decodes it fine.
+    QMediaFormat format(QMediaFormat::MPEG4);
+    format.setAudioCodec(QMediaFormat::AudioCodec::AAC);
+    recorder_->setMediaFormat(format);
+#endif
+    // Restore last paired PC from settings.
+    QSettings settings;
+    pcUrl_ = settings.value(QStringLiteral("pcUrl"), pcUrl_).toString();
+    token_ = settings.value(QStringLiteral("token")).toString();
+}
+
+void CompanionClient::setPcUrl(const QString& url) {
+    QString normalized = url.trimmed();
+    if (!normalized.startsWith(QStringLiteral("http://")) &&
+        !normalized.startsWith(QStringLiteral("https://"))) {
+        normalized = QStringLiteral("http://") + normalized;
+    }
+    if (normalized.endsWith(QLatin1Char('/'))) {
+        normalized.chop(1);
+    }
+    if (normalized == pcUrl_) {
+        return;
+    }
+    pcUrl_ = normalized;
+    emit pcUrlChanged();
+    QSettings().setValue(QStringLiteral("pcUrl"), pcUrl_);
+}
+
+void CompanionClient::setToken(const QString& token) {
+    const QString trimmed = token.trimmed();
+    if (trimmed == token_) {
+        return;
+    }
+    token_ = trimmed;
+    emit tokenChanged();
+    QSettings().setValue(QStringLiteral("token"), token_);
+}
+
+void CompanionClient::setComposerText(const QString& text) {
+    if (text == composerText_) {
+        return;
+    }
+    composerText_ = text;
+    emit composerTextChanged();
+}
+
+void CompanionClient::setBusy(bool busy) {
+    if (busy == busy_) {
+        return;
+    }
+    busy_ = busy;
+    emit busyChanged();
+}
+
+void CompanionClient::setStatus(const QString& text) {
+    statusText_ = text;
+    emit statusTextChanged();
+}
+
+void CompanionClient::setConnected(bool connected) {
+    if (connected == connected_) {
+        return;
+    }
+    connected_ = connected;
+    emit connectedChanged();
+}
+
+QUrl CompanionClient::apiUrl(const QString& path) const {
+    return QUrl(pcUrl_ + path);
+}
+
+QNetworkRequest CompanionClient::authedRequest(const QUrl& url) const {
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    if (!token_.isEmpty()) {
+        req.setRawHeader("X-Codebeat-Token", token_.toLatin1());
+    }
+    return req;
+}
+
+void CompanionClient::fail(const QString& message) {
+    setBusy(false);
+    setStatus(QStringLiteral("⚠ ") + message);
+}
+
+void CompanionClient::connectToServer() {
+    setBusy(true);
+    setStatus(QStringLiteral("Connecting to %1…").arg(pcUrl_));
+    QNetworkRequest req(apiUrl(QStringLiteral("/api/ping")));
+    req.setTransferTimeout(10000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code == 200) {
+            setConnected(true);
+            setStatus(QStringLiteral("✓ Connected to Codebeat"));
+            setBusy(false);
+            refreshConversations();
+        } else {
+            setConnected(false);
+            fail(QStringLiteral("Could not reach %1 (HTTP %2) — check address, token and that Codebeat is running")
+                     .arg(pcUrl_)
+                     .arg(code));
+        }
+    });
+}
+
+void CompanionClient::refreshConversations() {
+    if (!connected_) {
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/conversations")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            fail(QStringLiteral("Failed to load conversations (HTTP %1)").arg(code));
+            return;
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        QVariantList list;
+        if (err.error == QJsonParseError::NoError && doc.isObject()) {
+            for (const auto& v : doc.object().value(QStringLiteral("conversations")).toArray()) {
+                const auto o = v.toObject();
+                list.append(QVariantMap{
+                    {QStringLiteral("id"), o.value(QStringLiteral("id")).toString()},
+                    {QStringLiteral("title"), o.value(QStringLiteral("title")).toString()},
+                    {QStringLiteral("updatedAt"), o.value(QStringLiteral("updatedAt")).toString()},
+                    {QStringLiteral("pinned"), o.value(QStringLiteral("pinned")).toBool(false)},
+                    {QStringLiteral("folder"), o.value(QStringLiteral("folder")).toString()},
+                });
+            }
+        }
+        conversations_ = list;
+        emit conversationsChanged();
+    });
+}
+
+QVariantList CompanionClient::turnsFromHtml(const QString& html) const {
+    QVariantList out;
+    QTextDocument doc;
+    doc.setHtml(html);
+    QString currentRole;
+    QStringList currentLines;
+    auto flush = [&]() {
+        if (!currentRole.isEmpty()) {
+            const QString text = currentLines.join(QStringLiteral("\n")).trimmed();
+            if (!text.isEmpty()) {
+                out.append(QVariantMap{{QStringLiteral("role"), currentRole},
+                                       {QStringLiteral("text"), text}});
+            }
+        }
+        currentLines.clear();
+    };
+    for (const auto& line : doc.toPlainText().split('\n')) {
+        const QString t = line.trimmed();
+        if (t.startsWith(QStringLiteral("You:"))) {
+            flush();
+            currentRole = QStringLiteral("user");
+            currentLines.append(t.mid(4).trimmed());
+        } else if (t.startsWith(QStringLiteral("Codebeat:"))) {
+            flush();
+            currentRole = QStringLiteral("assistant");
+            QString rest = t.mid(9).trimmed();
+            if (rest.startsWith(QStringLiteral("Replying…"))) {
+                rest = rest.mid(9).trimmed();
+            }
+            currentLines.append(rest);
+        } else if (!currentRole.isEmpty() && !t.isEmpty()) {
+            currentLines.append(t);
+        }
+    }
+    flush();
+    return out;
+}
+
+void CompanionClient::openConversation(const QString& id) {
+    if (id.isEmpty()) {
+        return;
+    }
+    activeConversationId_ = id;
+    emit activeConversationIdChanged();
+    setBusy(true);
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/conversations/") + id));
+    req.setTransferTimeout(30000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        setBusy(false);
+        if (code != 200) {
+            fail(QStringLiteral("Failed to open conversation (HTTP %1)").arg(code));
+            return;
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            fail(QStringLiteral("Bad server response"));
+            return;
+        }
+        messages_ = turnsFromHtml(doc.object().value(QStringLiteral("html")).toString());
+        emit messagesChanged();
+        emit conversationOpened();
+    });
+}
+
+void CompanionClient::newConversation() {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/conversations")));
+    req.setTransferTimeout(15000);
+    const QByteArray payload = QJsonDocument(QJsonObject{}).toJson(QJsonDocument::Compact);
+    QNetworkReply* reply = nam_.post(req, payload);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            fail(QStringLiteral("Could not create chat (HTTP %1)").arg(code));
+            return;
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        const QString id = doc.object().value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) {
+            fail(QStringLiteral("Bad server response"));
+            return;
+        }
+        activeConversationId_ = id;
+        emit activeConversationIdChanged();
+        messages_.clear();
+        emit messagesChanged();
+        refreshConversations();
+        emit conversationOpened();
+    });
+}
+
+void CompanionClient::deleteConversation(const QString& id) {
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/conversations/") + id));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.deleteResource(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, id]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            fail(QStringLiteral("Delete failed (HTTP %1)").arg(code));
+            return;
+        }
+        if (id == activeConversationId_) {
+            activeConversationId_.clear();
+            emit activeConversationIdChanged();
+            messages_.clear();
+            emit messagesChanged();
+        }
+        refreshConversations();
+    });
+}
+
+void CompanionClient::sendMessage(const QString& text) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty() || busy_) {
+        return;
+    }
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    messages_.append(QVariantMap{{QStringLiteral("role"), QStringLiteral("user")},
+                                 {QStringLiteral("text"), trimmed}});
+    emit messagesChanged();
+    setComposerText(QString{});
+    setBusy(true);
+    setStatus(QStringLiteral("Codebeat is thinking…"));
+
+    QJsonObject body;
+    body.insert(QStringLiteral("conversationId"), activeConversationId_);
+    body.insert(QStringLiteral("text"), trimmed);
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/chat")));
+    req.setTransferTimeout(240000);  // local LLM generation can take a while
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        setBusy(false);
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        if (code != 200 || err.error != QJsonParseError::NoError || !doc.isObject()) {
+            const QString serverErr = doc.object().value(QStringLiteral("error")).toString();
+            messages_.append(QVariantMap{{QStringLiteral("role"), QStringLiteral("system")},
+                                         {QStringLiteral("text"), QStringLiteral("⚠ ") +
+                                                                     (serverErr.isEmpty()
+                                                                          ? QStringLiteral("Reply failed (HTTP %1)").arg(code)
+                                                                          : serverErr)}});
+            emit messagesChanged();
+            setStatus(QStringLiteral("Reply failed"));
+            return;
+        }
+        const auto obj = doc.object();
+        const QString replyText = obj.value(QStringLiteral("reply")).toString();
+        const QString convId = obj.value(QStringLiteral("conversationId")).toString();
+        if (!convId.isEmpty() && convId != activeConversationId_) {
+            activeConversationId_ = convId;
+            emit activeConversationIdChanged();
+        }
+        messages_.append(QVariantMap{{QStringLiteral("role"), QStringLiteral("assistant")},
+                                     {QStringLiteral("text"), replyText}});
+        emit messagesChanged();
+        setStatus(QStringLiteral("✓ Connected to Codebeat"));
+        refreshConversations();
+    });
+}
+
+void CompanionClient::recordAndTranscribe() {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    if (busy_) {
+        return;
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+    // Qt 6.10 permission API: value-type QMicrophonePermission requested
+    // through QCoreApplication::requestPermission.
+    const QPermission permission(QMicrophonePermission{});
+    if (qApp->checkPermission(permission) != Qt::PermissionStatus::Granted) {
+        setStatus(QStringLiteral("Requesting microphone permission…"));
+        qApp->requestPermission(permission, this, [this](const QPermission& result) {
+            if (result.status() == Qt::PermissionStatus::Granted) {
+                beginRecording();
+            } else {
+                setStatus(QStringLiteral("Microphone permission denied"));
+            }
+        });
+        return;
+    }
+#endif
+    beginRecording();
+#else
+    setStatus(QStringLiteral("Audio recording is not available in this build"));
+#endif
+}
+
+void CompanionClient::beginRecording() {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    if (busy_) {
+        return;
+    }
+    const QString path = QStandardPaths::writableLocation(QStandardPaths::TempLocation) +
+                         QStringLiteral("/codebeat_phone_rec.m4a");
+    recorder_->setOutputLocation(QUrl::fromLocalFile(path));
+    setBusy(true);
+    setStatus(QStringLiteral("🎙 Listening… speak now (6s)"));
+    recorder_->record();
+    QTimer::singleShot(6000, this, [this, path]() {
+        recorder_->stop();
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            fail(QStringLiteral("Recording failed"));
+            return;
+        }
+        const QByteArray wav = f.readAll();
+        f.close();
+        QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/stt")));
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("audio/wav"));
+        req.setTransferTimeout(120000);
+        QNetworkReply* reply = nam_.post(req, wav);
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            const QByteArray data = reply->readAll();
+            const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            reply->deleteLater();
+            setBusy(false);
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(data, &err);
+            const QString text = doc.object().value(QStringLiteral("text")).toString().trimmed();
+            if (code != 200 || text.isEmpty()) {
+                fail(QStringLiteral("Transcription failed (HTTP %1)").arg(code));
+                return;
+            }
+            setComposerText(text);
+            setStatus(QStringLiteral("✓ Heard you — review, then tap Send"));
+        });
+    });
+#else
+    setStatus(QStringLiteral("Audio recording is not available in this build"));
+#endif
+}
+

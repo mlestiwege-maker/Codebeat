@@ -17,6 +17,8 @@ cmake_install.cmake
 Makefile
 
 # Binary outputs
+*.apk
+*.aab
 codebeat_gui
 codebeat_train
 codebeat_repl
