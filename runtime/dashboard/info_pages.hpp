@@ -52,7 +52,8 @@ public:
     explicit SettingsPage(QWidget* parent = nullptr);
 
     void setConfigSummary(const QString& text);
-    void setInitialToggleState(bool autoRefreshEnabled, bool standbyEnabled);
+    void setInitialToggleState(bool autoRefreshEnabled, bool standbyEnabled, bool worklogEnabled = false);
+    void setThemeScene(const QString& sceneKey);
     void setAiModels(const QStringList& models, const QString& current);
     void setMicSources(const QStringList& sources, const QString& current);
     void setWhisperModel(const QString& model);
@@ -72,12 +73,16 @@ signals:
     void ttsStyleChanged(const QString& style);
     void ttsRateChanged(int rate);
     void semanticIndexRequested();
+    void themeSceneChanged(const QString& sceneKey);
+    void worklogToggled(bool enabled);
     void semanticPullRequested();
 
 private:
     QLabel* configLabel_{nullptr};
     class ToggleSwitch* autoRefreshToggle_{nullptr};
     class ToggleSwitch* standbyToggle_{nullptr};
+    class ToggleSwitch* worklogToggle_{nullptr};
+    QComboBox* themeCombo_{nullptr};
     QComboBox* modelCombo_{nullptr};
     QComboBox* whisperCombo_{nullptr};
     QPushButton* whisperDownloadBtn_{nullptr};

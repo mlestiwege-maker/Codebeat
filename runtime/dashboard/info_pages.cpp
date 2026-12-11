@@ -146,6 +146,7 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
 
     autoRefreshToggle_ = addToggleRow("Auto-refresh UI", "Periodically refresh the chat/voice badges");
     standbyToggle_ = addToggleRow("Voice standby listening", "Listen for the \"Codebeat\" wake word");
+    worklogToggle_ = addToggleRow("Screen worklog", "Journal active window + screen text every 5 min (local only, off by default)");
 
 
     // --- Full settings groups (model / mic / whisper / TTS), persisted to .env ---
@@ -268,6 +269,19 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
                          [this](int v) { emit ttsRateChanged(v); });
     }
 
+    addGroupTitle(QStringLiteral("APPEARANCE"));
+    {
+        auto* combo = addComboRow(QStringLiteral("Backdrop"), themeCombo_, {});
+        themeCombo_->addItem(QStringLiteral("Dusk City"), QStringLiteral("dusk"));
+        themeCombo_->addItem(QStringLiteral("Day Sky"), QStringLiteral("day"));
+        themeCombo_->addItem(QStringLiteral("Night Space"), QStringLiteral("night"));
+        themeCombo_->addItem(QStringLiteral("Aurora"), QStringLiteral("aurora"));
+        (void)combo;
+        QObject::connect(themeCombo_, &QComboBox::currentTextChanged, this, [this](const QString&) {
+            emit themeSceneChanged(themeCombo_->currentData().toString());
+        });
+    }
+
     addGroupTitle(QStringLiteral("DOCUMENT SEARCH (SEMANTIC)"));
     semanticStatusLabel_ = new QLabel(QStringLiteral("Checking index…"), card);
     semanticStatusLabel_->setStyleSheet(mutedLabel());
@@ -309,17 +323,33 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
                       [this](bool checked) { emit autoRefreshToggled(checked); });
     QObject::connect(standbyToggle_, &ToggleSwitch::toggled, this,
                       [this](bool checked) { emit standbyListeningToggled(checked); });
+    QObject::connect(worklogToggle_, &ToggleSwitch::toggled, this,
+                      [this](bool checked) { emit worklogToggled(checked); });
 }
 
 void SettingsPage::setConfigSummary(const QString& text) {
     configLabel_->setText(text);
 }
 
-void SettingsPage::setInitialToggleState(bool autoRefreshEnabled, bool standbyEnabled) {
+void SettingsPage::setInitialToggleState(bool autoRefreshEnabled, bool standbyEnabled, bool worklogEnabled) {
     const QSignalBlocker b1(autoRefreshToggle_);
     const QSignalBlocker b2(standbyToggle_);
+    const QSignalBlocker b3(worklogToggle_);
     autoRefreshToggle_->setChecked(autoRefreshEnabled);
     standbyToggle_->setChecked(standbyEnabled);
+    if (worklogToggle_ != nullptr) {
+        worklogToggle_->setChecked(worklogEnabled);
+    }
+}
+
+void SettingsPage::setThemeScene(const QString& sceneKey) {
+    if (themeCombo_ == nullptr) {
+        return;
+    }
+    themeCombo_->blockSignals(true);
+    const int idx = themeCombo_->findData(sceneKey);
+    themeCombo_->setCurrentIndex(idx >= 0 ? idx : 0);
+    themeCombo_->blockSignals(false);
 }
 
 void SettingsPage::setAiModels(const QStringList& models, const QString& current) {

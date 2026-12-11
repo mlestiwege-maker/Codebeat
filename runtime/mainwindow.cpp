@@ -5267,6 +5267,45 @@ if (lowered == "charts" || lowered == "list charts") {
         return "Always. Keep going — we’re making great progress.";
     }
 
+    if (lowered.startsWith("worklog")) {
+        handled = true;
+        const QString wlPath = codebeatRootDir() + "/data/processed/worklog.jsonl";
+        if (lowered == "worklog on") {
+            worklogEnabled_ = true;
+            persistEnvValue(QStringLiteral("CODEBEAT_WORKLOG"), QStringLiteral("1"));
+            lastWorklogSecs_ = 0;
+            return QStringLiteral("Screen worklog enabled, Sir. I'll journal your active window every 5 minutes — local only, clearable any time.");
+        }
+        if (lowered == "worklog off") {
+            worklogEnabled_ = false;
+            persistEnvValue(QStringLiteral("CODEBEAT_WORKLOG"), QStringLiteral("0"));
+            return QStringLiteral("Screen worklog disabled, Sir.");
+        }
+        if (lowered == "worklog clear") {
+            QFile::remove(wlPath);
+            QMetaObject::invokeMethod(this, [this]() { refreshWorklogPanel(); }, Qt::QueuedConnection);
+            return QStringLiteral("Screen worklog cleared, Sir.");
+        }
+        int todayCount = 0;
+        int totalCount = 0;
+        QFile wf(wlPath);
+        if (wf.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QDate today = QDate::currentDate();
+            for (const auto& line : QString::fromUtf8(wf.readAll()).split('\n', Qt::SkipEmptyParts)) {
+                QJsonParseError perr;
+                const auto entry = QJsonDocument::fromJson(line.toUtf8(), &perr).object();
+                ++totalCount;
+                if (QDateTime::fromString(entry.value(QStringLiteral("ts")).toString(), Qt::ISODate).date() == today) {
+                    ++todayCount;
+                }
+            }
+        }
+        return QStringLiteral("Screen worklog: %1 (%2 entries today, %3 total). Journal: data/processed/worklog.jsonl")
+            .arg(worklogEnabled_ ? QStringLiteral("ON") : QStringLiteral("OFF"))
+            .arg(todayCount)
+            .arg(totalCount);
+    }
+
     if (lowered == "explain clipboard" || lowered == "explain copied text" || lowered == "explain clipboard content") {
         handled = true;
         const QString clip = lastClipboardText_.trimmed();
@@ -5458,6 +5497,24 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                          knownDownloadFiles_ = current;
                      });
     loadCustomWorkflows();
+    {
+        bool ok = false;
+        const int v = qEnvironmentVariableIntValue("CODEBEAT_WORKLOG", &ok);
+        worklogEnabled_ = ok && v != 0;
+    }
+    worklogTimer_ = new QTimer(this);
+    worklogTimer_->setInterval(30000);
+    QObject::connect(worklogTimer_, &QTimer::timeout, this, [this]() {
+        if (!worklogEnabled_ || worklogCaptureInProgress_) {
+            return;
+        }
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        if (now - lastWorklogSecs_ >= 300) {
+            lastWorklogSecs_ = now;
+            captureWorklogEntry();
+        }
+    });
+    worklogTimer_->start();
     QTimer::singleShot(30000, this, [this]() {
         if (!QFileInfo::exists(codebeatRootDir() + "/data/processed/semantic_index.json")) {
             rebuildSemanticIndex();
@@ -5781,6 +5838,13 @@ void MainWindow::buildDashboardUi() {
     centerCol->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
     // Fantasy landscape backdrop behind the centre column (mockup home).
     homeBackdrop_ = new HomeBackdrop(centerCol);
+    {
+        const QString sceneKey = qEnvironmentVariable("CODEBEAT_THEME_SCENE").trimmed().toLower();
+        const int sceneIdx = sceneKey == QStringLiteral("day") ? 1
+            : sceneKey == QStringLiteral("night") ? 2
+            : sceneKey == QStringLiteral("aurora") ? 3 : 0;
+        homeBackdrop_->setScene(sceneIdx);
+    }
     centerCol->installEventFilter(this);  // keep backdrop sized to the column
     auto* centerLayout = new QVBoxLayout(centerCol);
     centerLayout->setContentsMargins(12, 10, 12, 10);
@@ -7032,7 +7096,7 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
             logsPage_->setLogText(voiceAuditLogTail());
             workspaceStack_->setCurrentIndex(logsPageIndex_);
         } else if (id == "settings") {
-            settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+            settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled(), worklogEnabled_);
             refreshSettingsPickers();
             settingsPage_->setConfigSummary(ollamaStatus());
             workspaceStack_->setCurrentIndex(settingsPageIndex_);
@@ -7099,7 +7163,7 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     QObject::connect(titleBar_, &TitleBar::insightsClicked, this, [this]() { runQuickAction("ollama status"); });
     QObject::connect(titleBar_, &TitleBar::settingsClicked, this, [this]() {
         navSidebar_->setActiveItem("settings");
-        settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+        settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled(), worklogEnabled_);
         refreshSettingsPickers();
         settingsPage_->setConfigSummary(ollamaStatus());
         workspaceStack_->setCurrentIndex(settingsPageIndex_);
@@ -7108,7 +7172,7 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     // anything — dead button. Same destination as the title bar's gear.
     QObject::connect(workspaceSettingsBtn, &QToolButton::clicked, this, [this]() {
         navSidebar_->setActiveItem("settings");
-        settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+        settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled(), worklogEnabled_);
         refreshSettingsPickers();
         settingsPage_->setConfigSummary(ollamaStatus());
         workspaceStack_->setCurrentIndex(settingsPageIndex_);
@@ -7189,6 +7253,29 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     QObject::connect(settingsPage_, &SettingsPage::ttsRateChanged, this, [this](int rate) {
         tts_rate_ = rate;
         persistEnvValue(QStringLiteral("CODEBEAT_TTS_RATE"), QString::number(rate));
+    });
+    QObject::connect(settingsPage_, &SettingsPage::worklogToggled, this, [this](bool on) {
+        worklogEnabled_ = on;
+        persistEnvValue(QStringLiteral("CODEBEAT_WORKLOG"), on ? QStringLiteral("1") : QStringLiteral("0"));
+        if (on) {
+            lastWorklogSecs_ = 0;
+        }
+        pushNotification(QStringLiteral("Screen worklog ") + (on ? QStringLiteral("enabled") : QStringLiteral("disabled")));
+    });
+    QObject::connect(settingsPage_, &SettingsPage::themeSceneChanged, this, [this](const QString& key) {
+        const int idx = key == QStringLiteral("day") ? 1
+            : key == QStringLiteral("night") ? 2
+            : key == QStringLiteral("aurora") ? 3 : 0;
+        if (homeBackdrop_ != nullptr) {
+            homeBackdrop_->setScene(idx);
+        }
+        persistEnvValue(QStringLiteral("CODEBEAT_THEME_SCENE"), key);
+        pushNotification(QStringLiteral("Backdrop: ") + key);
+    });
+    QObject::connect(tasksPanel_, &TasksPanel::clearWorklogRequested, this, [this]() {
+        QFile::remove(codebeatRootDir() + "/data/processed/worklog.jsonl");
+        refreshWorklogPanel();
+        pushNotification(QStringLiteral("Screen worklog cleared"));
     });
     QObject::connect(settingsPage_, &SettingsPage::semanticIndexRequested, this,
                      [this]() { rebuildSemanticIndex(); });
@@ -7288,6 +7375,7 @@ void MainWindow::refreshSettingsPickers() {
     const QString whisper = qEnvironmentVariable("CODEBEAT_WHISPER_MODEL").trimmed();
     settingsPage_->setWhisperModel(whisper.isEmpty() ? QStringLiteral("tiny.en") : whisper);
     settingsPage_->setTtsSettings(tts_engine_, tts_voice_, tts_style_, tts_rate_);
+    settingsPage_->setThemeScene(qEnvironmentVariable("CODEBEAT_THEME_SCENE").trimmed());
 
     auto* ollamaProc = new QProcess(this);
     QObject::connect(ollamaProc, &QProcess::finished, this,
@@ -7347,6 +7435,117 @@ void MainWindow::refreshSettingsPickers() {
                          pactlProc->deleteLater();
                      });
     pactlProc->start(QStringLiteral("pactl"), {QStringLiteral("list"), QStringLiteral("short"), QStringLiteral("sources")});
+}
+
+void MainWindow::captureWorklogEntry() {
+    if (worklogCaptureInProgress_) {
+        return;
+    }
+    worklogCaptureInProgress_ = true;
+    worklogPendingTitle_.clear();
+    const QString shotPath = QDir::tempPath() + "/codebeat_worklog.png";
+
+    auto* titleProc = new QProcess(this);
+    QObject::connect(titleProc, &QProcess::finished, this,
+                     [this, titleProc, shotPath](int, QProcess::ExitStatus) {
+                         worklogPendingTitle_ = QString::fromUtf8(titleProc->readAllStandardOutput()).trimmed();
+                         titleProc->deleteLater();
+                         auto* shotProc = new QProcess(this);
+                         QObject::connect(shotProc, &QProcess::finished, this,
+                                          [this, shotProc, shotPath](int code, QProcess::ExitStatus status) {
+                                              shotProc->deleteLater();
+                                              const bool haveShot =
+                                                  status == QProcess::NormalExit && code == 0 && QFileInfo::exists(shotPath);
+                                              if (!haveShot) {
+                                                  appendWorklogEntry(worklogPendingTitle_, QString{});
+                                                  return;
+                                              }
+                                              auto* ocrProc = new QProcess(this);
+                                              QObject::connect(ocrProc, &QProcess::finished, this,
+                                                               [this, ocrProc](int, QProcess::ExitStatus) {
+                                                                   QString snippet =
+                                                                       QString::fromUtf8(ocrProc->readAllStandardOutput())
+                                                                           .simplified()
+                                                                           .left(220);
+                                                                   ocrProc->deleteLater();
+                                                                   appendWorklogEntry(worklogPendingTitle_, snippet);
+                                                               });
+                                              ocrProc->start(QStringLiteral("tesseract"),
+                                                             {shotPath, QStringLiteral("stdout")});
+                                          });
+                         QObject::connect(shotProc, &QProcess::errorOccurred, this,
+                                          [this, shotProc](QProcess::ProcessError) {
+                                              shotProc->deleteLater();
+                                              appendWorklogEntry(worklogPendingTitle_, QString{});
+                                          });
+                         if (!QStandardPaths::findExecutable(QStringLiteral("grim")).isEmpty()) {
+                             shotProc->start(QStringLiteral("grim"), {shotPath});
+                         } else {
+                             shotProc->start(QStringLiteral("spectacle"),
+                                             {QStringLiteral("-b"), QStringLiteral("-n"), QStringLiteral("-o"), shotPath});
+                         }
+                     });
+    QObject::connect(titleProc, &QProcess::errorOccurred, this, [this, titleProc, shotPath](QProcess::ProcessError) {
+        (void)shotPath;
+        titleProc->deleteLater();
+        appendWorklogEntry(worklogPendingTitle_, QString{});
+    });
+    titleProc->start(QStringLiteral("xdotool"),
+                     {QStringLiteral("getactivewindow"), QStringLiteral("getwindowname")});
+}
+
+void MainWindow::appendWorklogEntry(const QString& windowTitle, const QString& ocrSnippet) {
+    if (!worklogCaptureInProgress_) {
+        return;
+    }
+    worklogCaptureInProgress_ = false;
+    const QString path = codebeatRootDir() + "/data/processed/worklog.jsonl";
+    QDir().mkpath(codebeatRootDir() + "/data/processed");
+    QJsonObject entry;
+    entry.insert(QStringLiteral("ts"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+    entry.insert(QStringLiteral("window"), windowTitle);
+    entry.insert(QStringLiteral("ocr"), ocrSnippet);
+    QFile f(path);
+    if (f.open(QIODevice::Append | QIODevice::Text)) {
+        f.write(QJsonDocument(entry).toJson(QJsonDocument::Compact));
+        f.write("\n");
+        f.close();
+    }
+    refreshWorklogPanel();
+}
+
+void MainWindow::refreshWorklogPanel() {
+    if (tasksPanel_ == nullptr) {
+        return;
+    }
+    QList<WorklogEntryInfo> items;
+    QFile f(codebeatRootDir() + "/data/processed/worklog.jsonl");
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QDate today = QDate::currentDate();
+        QList<WorklogEntryInfo> all;
+        for (const auto& line : QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts)) {
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(line.toUtf8(), &err);
+            if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+                continue;
+            }
+            const auto o = doc.object();
+            const QDateTime dt = QDateTime::fromString(o.value(QStringLiteral("ts")).toString(), Qt::ISODate).toLocalTime();
+            if (!dt.isValid() || dt.date() != today) {
+                continue;
+            }
+            QString snippet = o.value(QStringLiteral("ocr")).toString().simplified();
+            if (snippet.size() > 140) {
+                snippet = snippet.left(137) + QStringLiteral("…");
+            }
+            all.append({dt.toString(QStringLiteral("HH:mm")),
+                        o.value(QStringLiteral("window")).toString(), snippet});
+        }
+        for (int i = all.size() - 1; i >= 0 && items.size() < 12; --i) {
+            items.append(all.at(i));
+        }
+    }
+    tasksPanel_->setWorklogEntries(items);
 }
 
 QString MainWindow::morningBriefingText() {
@@ -7481,6 +7680,7 @@ if (statStrip_ != nullptr) {
 
     rightRail_->setTasks(reminderSummaries());
     refreshTasksPanel();
+    refreshWorklogPanel();
     rightRail_->setMemoryFacts(recentLearnedFacts());
     rightRail_->setNotifications(recentNotifications());
     if (recentProjectsPanel_ != nullptr) {

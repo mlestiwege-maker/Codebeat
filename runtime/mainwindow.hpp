@@ -217,6 +217,9 @@ private:
     void refreshWorkflowBuilder();
     void persistEnvValue(const QString& key, const QString& value);
     void refreshSettingsPickers();
+    void captureWorklogEntry();
+    void appendWorklogEntry(const QString& windowTitle, const QString& ocrSnippet);
+    void refreshWorklogPanel();
     void rebuildSemanticIndex();
     QString semanticSearch(const QString& query) const;
     QVector<float> embedTextViaOllama(const QString& text) const;
@@ -417,6 +420,11 @@ private:
     QString lastClipboardText_;
     qint64 lastClipboardAtSecs_{0};
     bool suppressClipboardWatch_{false};
+    QTimer* worklogTimer_{nullptr};
+    bool worklogEnabled_{false};
+    bool worklogCaptureInProgress_{false};
+    qint64 lastWorklogSecs_{0};
+    QString worklogPendingTitle_;
     int tasksPageIndex_{-1};
     QWidget* briefingCard_{nullptr};
     QLabel* briefingText_{nullptr};

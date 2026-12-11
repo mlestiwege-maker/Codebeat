@@ -14,6 +14,10 @@ class HomeBackdrop final : public QWidget {
 public:
     explicit HomeBackdrop(QWidget* parent = nullptr);
 
+    // 0 = Dusk City, 1 = Day Sky, 2 = Night Space, 3 = Aurora
+    void setScene(int scene);
+    int scene() const { return scene_; }
+
 protected:
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
@@ -22,4 +26,5 @@ private:
     void regenerate();
 
     QPixmap cache_;
+    int scene_{0};
 };

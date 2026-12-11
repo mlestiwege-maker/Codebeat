@@ -136,6 +136,35 @@ TasksPanel::TasksPanel(QWidget* parent) : QWidget(parent) {
     QObject::connect(importBtn, &QPushButton::clicked, this, [this]() { emit importIcsRequested(); });
     rightLayout->addWidget(importBtn);
 
+    auto* worklogTitle = new QLabel(QStringLiteral("Screen Worklog"), right);
+    worklogTitle->setStyleSheet(panelTitleLabel());
+    rightLayout->addWidget(worklogTitle);
+
+    auto* worklogScroll = new QScrollArea(right);
+    worklogScroll->setWidgetResizable(true);
+    worklogScroll->setFrameShape(QFrame::NoFrame);
+    worklogScroll->setFixedHeight(170);
+    worklogScroll->setStyleSheet(
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollArea > QWidget > QWidget { background: transparent; }");
+    auto* worklogContainer = new QWidget(worklogScroll);
+    worklogContainer->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+    worklogLayout_ = new QVBoxLayout(worklogContainer);
+    worklogLayout_->setContentsMargins(0, 0, 0, 0);
+    worklogLayout_->setSpacing(4);
+    worklogScroll->setWidget(worklogContainer);
+    rightLayout->addWidget(worklogScroll);
+
+    auto* clearWorklogBtn = new QPushButton(QStringLiteral("Clear worklog"), right);
+    clearWorklogBtn->setCursor(Qt::PointingHandCursor);
+    clearWorklogBtn->setStyleSheet(
+        QString("QPushButton { background: transparent; color: %1; border: 1px solid rgba(255,255,255,36); border-radius: 9px; padding: 5px 12px; font-family: 'Segoe UI'; font-size: 11px; }"
+                "QPushButton:hover { color: #f87171; border-color: rgba(248,113,113,120); }")
+            .arg(kTextSecondary));
+    QObject::connect(clearWorklogBtn, &QPushButton::clicked, this,
+                     [this]() { emit clearWorklogRequested(); });
+    rightLayout->addWidget(clearWorklogBtn, 0, Qt::AlignLeft);
+
     layout->addWidget(right, 2);
 }
 
@@ -237,4 +266,39 @@ void TasksPanel::rebuild() {
             }
         }
     }
+}
+
+void TasksPanel::setWorklogEntries(const QList<WorklogEntryInfo>& entries) {
+    if (worklogLayout_ == nullptr) {
+        return;
+    }
+    clearLayout(worklogLayout_);
+    if (entries.isEmpty()) {
+        auto* empty = new QLabel(QStringLiteral("No entries yet — enable Screen worklog in Settings."), this);
+        empty->setWordWrap(true);
+        empty->setStyleSheet(mutedLabel());
+        worklogLayout_->addWidget(empty);
+        return;
+    }
+    for (const auto& entry : entries) {
+        auto* entryBox = new QWidget(this);
+        entryBox->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+        auto* entryLayout = new QVBoxLayout(entryBox);
+        entryLayout->setContentsMargins(2, 1, 2, 1);
+        entryLayout->setSpacing(0);
+        auto* head = new QLabel(QStringLiteral("%1  %2").arg(entry.time, entry.window.isEmpty() ? QStringLiteral("(no window)") : entry.window), entryBox);
+        head->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+                .arg(kTextPrimary));
+        entryLayout->addWidget(head);
+        if (!entry.snippet.isEmpty()) {
+            auto* snippet = new QLabel(entry.snippet, entryBox);
+            snippet->setWordWrap(true);
+            snippet->setStyleSheet(
+                QString("color: %1; font-size: 10px; border: none; background: transparent;").arg(kTextMuted));
+            entryLayout->addWidget(snippet);
+        }
+        worklogLayout_->addWidget(entryBox);
+    }
+    worklogLayout_->addStretch();
 }
