@@ -171,6 +171,19 @@ QVariantList CompanionClient::turnsFromHtml(const QString& html) const {
     QVariantList out;
     QTextDocument doc;
     doc.setHtml(html);
+    // Turn labels normally start a paragraph, but a turn appended at the
+    // document end can glue onto the previous block ("...)You: ..."), which
+    // the line-based split below would miss. Force a line break before any
+    // label that is not already at a line start.
+    QString plain = doc.toPlainText();
+    for (const QString& label : {QStringLiteral("You:"), QStringLiteral("Codebeat:")}) {
+        for (int i = plain.indexOf(label, 1); i > 0;) {
+            if (plain.at(i - 1) != QLatin1Char('\n')) {
+                plain.insert(i, QLatin1Char('\n'));
+            }
+            i = plain.indexOf(label, i + label.size() + 1);
+        }
+    }
     QString currentRole;
     QStringList currentLines;
     auto flush = [&]() {
@@ -183,7 +196,7 @@ QVariantList CompanionClient::turnsFromHtml(const QString& html) const {
         }
         currentLines.clear();
     };
-    for (const auto& line : doc.toPlainText().split('\n')) {
+    for (const auto& line : plain.split('\n')) {
         const QString t = line.trimmed();
         if (t.startsWith(QStringLiteral("You:"))) {
             flush();

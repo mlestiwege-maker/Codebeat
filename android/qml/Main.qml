@@ -97,7 +97,7 @@ ApplicationWindow {
                     font.bold: true
                 }
                 Label {
-                    text: "On your PC: Settings ▸ Phone Companion shows the address + token. Both devices must be on the same Wi-Fi."
+                    text: "On your PC, open Settings, then Phone Companion — it shows the address + token. Both devices must be on the same Wi-Fi."
                     color: "#7e93ad"
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
@@ -106,7 +106,6 @@ ApplicationWindow {
                 TextField {
                     id: pcField
                     Layout.fillWidth: true
-                    placeholderText: "192.168.1.50:8765"
                     text: client.pcUrl
                     color: "#e6edf3"
                     background: Rectangle {
@@ -119,7 +118,6 @@ ApplicationWindow {
                 TextField {
                     id: tokenField
                     Layout.fillWidth: true
-                    placeholderText: "paste token from PC Settings"
                     text: client.token
                     echoMode: TextInput.Password
                     color: "#e6edf3"

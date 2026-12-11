@@ -7749,7 +7749,18 @@ void MainWindow::startSyncServer() {
                 QTextDocument doc;
                 doc.setHtml(existing->html);
                 QList<QPair<QString, QString>> turns;
-                for (const auto& line : doc.toPlainText().split('\n')) {
+                // Labels glued to the previous block ("...)You: ...") must
+                // still split into turns (mirrors the companion client).
+                QString plainHistory = doc.toPlainText();
+                for (const QString& label : {QStringLiteral("You:"), QStringLiteral("Codebeat:")}) {
+                    for (int i = plainHistory.indexOf(label, 1); i > 0;) {
+                        if (plainHistory.at(i - 1) != QLatin1Char('\n')) {
+                            plainHistory.insert(i, QLatin1Char('\n'));
+                        }
+                        i = plainHistory.indexOf(label, i + label.size() + 1);
+                    }
+                }
+                for (const auto& line : plainHistory.split('\n')) {
                     const QString t = line.trimmed();
                     if (t.startsWith(QStringLiteral("You:"))) {
                         turns.append({QStringLiteral("user"), t.mid(4).trimmed()});

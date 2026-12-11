@@ -7,7 +7,9 @@
 #     Codebeat dev machine), JDK 17+
 #   * Qt 6.10.2 for Android arm64 at ~/Qt-android (installed via aqtinstall)
 #
-# Usage: ./build-apk.sh [build-dir]   (default /tmp/opencode/codebeat_android_build)
+# Usage: ./build-apk.sh [build-dir]
+#        ANDROID_ABI=armeabi-v7a ./build-apk.sh   # 32-bit phones (Galaxy M13 etc.)
+# Default build dir: /tmp/opencode/codebeat_android_build_<ABI>
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,10 +23,18 @@ fi
 if [ -n "${JAVA_HOME:-}" ]; then
     export PATH="$JAVA_HOME/bin:$PATH"
 fi
-QT_ANDROID="${QT_ANDROID:-$HOME/Qt-android/6.10.2/android_arm64_v8a}"
+# Target ABI: arm64-v8a (most modern phones) or armeabi-v7a (32-bit phones,
+# e.g. Galaxy M13). Each ABI has its own aqt kit dir + CMake build dir.
+ANDROID_ABI="${ANDROID_ABI:-arm64-v8a}"
+case "$ANDROID_ABI" in
+    arm64-v8a)    QT_ARCH_DIR=android_arm64_v8a ;;
+    armeabi-v7a)  QT_ARCH_DIR=android_armv7 ;;
+    *) echo "Unsupported ANDROID_ABI: $ANDROID_ABI" >&2; exit 1 ;;
+esac
+QT_ANDROID="${QT_ANDROID:-$HOME/Qt-android/6.10.2/$QT_ARCH_DIR}"
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}"
 export ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-$ANDROID_SDK_ROOT/ndk/28.2.13676358}"
-BUILD_DIR="${1:-/tmp/opencode/codebeat_android_build}"
+BUILD_DIR="${1:-/tmp/opencode/codebeat_android_build_$ANDROID_ABI}"
 
 # Cross-compiled Qt needs a matching host Qt (Qt6HostInfo + build tools).
 # Prefer the aqt-installed host Qt 6.10.2; the distro Qt packaging lacks
@@ -37,9 +47,12 @@ if [ -z "${QT_HOST_PATH:-}" ]; then
     fi
 fi
 
+# aqt sometimes installs kit bin/ scripts without the executable bit.
+[ -x "$QT_ANDROID/bin/qt-cmake" ] || chmod +x "$QT_ANDROID"/bin/* 2>/dev/null || true
+
 "$QT_ANDROID/bin/qt-cmake" -S "$SCRIPT_DIR" -B "$BUILD_DIR" \
     -DQT_HOST_PATH="$QT_HOST_PATH" \
-    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_ABI="$ANDROID_ABI" \
     -DANDROID_PLATFORM=android-28 \
     -DCMAKE_BUILD_TYPE=Release
 
@@ -64,8 +77,8 @@ if [ ! -f "$KEYSTORE" ]; then
         -dname "CN=Android Debug,O=Android,C=US" \
         -keyalg RSA -keysize 2048 -validity 10000
 fi
-ALIGNED="$BUILD_DIR/CodebeatCompanion-aligned.apk"
-APK="$BUILD_DIR/CodebeatCompanion.apk"
+ALIGNED="$BUILD_DIR/CodebeatCompanion-$ANDROID_ABI-aligned.apk"
+APK="$BUILD_DIR/CodebeatCompanion-$ANDROID_ABI.apk"
 "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED" "$ALIGNED"
 "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" \
     --ks-pass pass:android --key-pass pass:android \
