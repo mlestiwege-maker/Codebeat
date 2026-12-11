@@ -14,7 +14,13 @@ int main(int argc, char* argv[]) {
     // conversations.json silently clobbered each other's chat history
     // (last saver wins the whole file). The second launch now activates
     // the running window and exits.
-    const QString userName = qEnvironmentVariable("USER", QStringLiteral("user"));
+    QString userName = qEnvironmentVariable("USER", QStringLiteral("user"));
+    // Test harnesses (Xvfb) launch beside a real desktop instance: a suffix
+    // gives them their own lock namespace without weakening the default.
+    const QString instanceSuffix = qEnvironmentVariable("CODEBEAT_INSTANCE_SUFFIX").trimmed();
+    if (!instanceSuffix.isEmpty()) {
+        userName += QLatin1Char('-') + instanceSuffix;
+    }
     const QString serverName = QStringLiteral("codebeat-gui-") + userName;
     static QLockFile instanceLock(QDir::tempPath() + "/codebeat_gui_" + userName + ".lock");
     instanceLock.setStaleLockTime(0);

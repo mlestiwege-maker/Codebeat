@@ -76,6 +76,7 @@ enum class NavIcon {
     Globe,
     Book,
     FileOpen,
+    Task,
 };
 
 // Draws a crisp outline glyph in the given colour.

@@ -50,6 +50,7 @@ class BrainOrb;
 class HomeBackdrop;
 class DockBar;
 class ConversationsPanel;
+class TasksPanel;
 class RecentProjectsPanel;
 class CurrentTaskPanel;
 class MemoryCardPanel;
@@ -190,6 +191,8 @@ private:
     void deleteConversationById(const QString& id);
     void renameConversationById(const QString& id);
     void exportConversationById(const QString& id);
+    void showChatMessageMenu(const QPoint& pos);
+    void refreshTasksPanel();
     QString morningBriefingText();
     void refreshBatteryCacheAsync();
     void maybeContinueVoiceConversation();
@@ -376,6 +379,8 @@ private:
     bool chatStoreInitialized_{false};
     qint64 chatStoreMtimeMs_{0};
     ConversationsPanel* conversationsPanel_{nullptr};
+    TasksPanel* tasksPanel_{nullptr};
+    int tasksPageIndex_{-1};
     QWidget* briefingCard_{nullptr};
     QLabel* briefingText_{nullptr};
     bool briefingDismissed_{false};

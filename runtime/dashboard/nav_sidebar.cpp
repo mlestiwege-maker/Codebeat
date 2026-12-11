@@ -37,6 +37,7 @@ const std::vector<NavItem>& navItems() {
         {"automation", "Automation", NavIcon::Automation, ""},
         {"plugins", "Plugins", NavIcon::Plugin, ""},
         {"knowledge", "Knowledge Base", NavIcon::Book, ""},
+        {"tasks", "Tasks", NavIcon::Task, ""},
         {"settings", "Settings", NavIcon::Settings, ""},
     };
     return items;

@@ -291,6 +291,12 @@ QIcon navIcon(NavIcon kind, const QColor& color, int size) {
             painter.drawRoundedRect(QRectF(8.2, 11.4, 8.4, 5.6), 1.2, 1.2);
             break;
         }
+        case NavIcon::Task: {
+            painter.drawRoundedRect(QRectF(5.2, 3.4, 13.6, 17.2), 2.0, 2.0);
+            painter.drawRoundedRect(QRectF(9.2, 1.8, 5.6, 4.2), 1.6, 1.6);
+            painter.drawPolyline(QPolygonF({QPointF(8.4, 12.4), QPointF(11.0, 15.0), QPointF(16.0, 9.2)}));
+            break;
+        }
         case NavIcon::Settings: {
             for (int i = 0; i < 3; ++i) {
                 const qreal y = 6.4 + i * 5.6;

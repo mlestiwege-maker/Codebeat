@@ -17,6 +17,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTimer>
+#include <QTimeZone>
 #include <QRegularExpression>
 #include <QFrame>
 #include <QFileInfo>
@@ -37,7 +38,10 @@
 #include <QTextCursor>
 #include <QTabBar>
 #include <QStackedWidget>
+#include <QApplication>
+#include <QClipboard>
 #include <QFileDialog>
+#include <QMenu>
 #include <QInputDialog>
 #include <QSaveFile>
 #include <QMessageBox>
@@ -71,6 +75,7 @@
 #include "runtime/dashboard/home_backdrop.hpp"
 #include "runtime/dashboard/conversations_panel.hpp"
 #include "runtime/dashboard/markdown_html.hpp"
+#include "runtime/dashboard/tasks_panel.hpp"
 #include "runtime/dashboard/dock_bar.hpp"
 
 #include <pwd.h>
@@ -3346,6 +3351,121 @@ void MainWindow::maybeContinueVoiceConversation() {
         QDateTime::currentSecsSinceEpoch() + std::max(10, wake_command_window_secs_);
 }
 
+void MainWindow::showChatMessageMenu(const QPoint& pos) {
+    if (chatView_ == nullptr) {
+        return;
+    }
+    const QTextBlock hitBlock = chatView_->cursorForPosition(pos).block();
+    if (!hitBlock.isValid()) {
+        return;
+    }
+    struct Turn {
+        int firstBlock{0};
+        int lastBlock{0};
+        bool isUser{false};
+        QTextBlock first;
+    };
+    QList<Turn> turns;
+    const QTextDocument* doc = chatView_->document();
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        const QString t = b.text().trimmed();
+        const bool isUserStart = t.startsWith(QStringLiteral("You:"));
+        const bool isAsstStart = t.startsWith(QStringLiteral("Codebeat:"));
+        if (isUserStart || isAsstStart) {
+            turns.append({b.blockNumber(), b.blockNumber(), isUserStart, b});
+        } else if (!turns.isEmpty()) {
+            turns.last().lastBlock = b.blockNumber();
+        }
+    }
+    const Turn* hit = nullptr;
+    for (const auto& turn : turns) {
+        if (hitBlock.blockNumber() >= turn.firstBlock && hitBlock.blockNumber() <= turn.lastBlock) {
+            hit = &turn;
+            break;
+        }
+    }
+    if (hit == nullptr) {
+        return;
+    }
+    auto turnText = [](const Turn& turn, bool stripPrefix) {
+        QStringList lines;
+        for (QTextBlock b = turn.first; b.isValid(); b = b.next()) {
+            lines.append(b.text());
+            if (b.blockNumber() >= turn.lastBlock) {
+                break;
+            }
+        }
+        QString joined = lines.join(QStringLiteral("\n")).trimmed();
+        if (stripPrefix) {
+            if (joined.startsWith(QStringLiteral("You:"))) {
+                joined = joined.mid(4).trimmed();
+            } else if (joined.startsWith(QStringLiteral("Codebeat:"))) {
+                joined = joined.mid(9).trimmed();
+            }
+        }
+        return joined;
+    };
+
+    const bool busy = ollama_watcher_.isRunning() || streaming_in_progress_;
+    QMenu menu(chatView_);
+    const QString text = turnText(*hit, true);
+    QAction* copyAct = menu.addAction(QStringLiteral("Copy message"));
+    QAction* regenAct = nullptr;
+    QAction* editAct = nullptr;
+    if (!hit->isUser) {
+        const Turn* prevUser = nullptr;
+        for (const auto& t : turns) {
+            if (&t == hit) {
+                break;
+            }
+            if (t.isUser) {
+                prevUser = &t;
+            }
+        }
+        if (prevUser != nullptr && !busy) {
+            regenAct = menu.addAction(QStringLiteral("Regenerate reply"));
+            regenAct->setProperty("userText", turnText(*prevUser, true));
+            regenAct->setProperty("truncatePos", hit->first.position());
+        }
+    } else if (!busy) {
+        editAct = menu.addAction(QStringLiteral("Edit & resend"));
+        editAct->setProperty("userText", text);
+        editAct->setProperty("truncatePos", hit->first.position());
+    }
+    if (busy) {
+        auto* info = menu.addAction(QStringLiteral("Codebeat is replying…"));
+        info->setEnabled(false);
+    }
+    QAction* chosen = menu.exec(chatView_->mapToGlobal(pos));
+    if (chosen == copyAct) {
+        QApplication::clipboard()->setText(text);
+    } else if (chosen == regenAct) {
+        const QString userText = regenAct->property("userText").toString();
+        const int truncatePos = regenAct->property("truncatePos").toInt();
+        QTextCursor sel(chatView_->document());
+        sel.setPosition(truncatePos);
+        sel.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+        sel.removeSelectedText();
+        input_->setPlainText(userText);
+        onSend();
+    } else if (chosen == editAct) {
+        bool ok = false;
+        const QString edited = QInputDialog::getText(
+            this, QStringLiteral("Edit message"), QStringLiteral("Message:"), QLineEdit::Normal,
+            editAct->property("userText").toString(), &ok);
+        if (!ok || edited.trimmed().isEmpty()) {
+            return;
+        }
+        const int truncatePos = editAct->property("truncatePos").toInt();
+        QTextCursor sel(chatView_->document());
+        sel.setPosition(truncatePos);
+        sel.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+        sel.removeSelectedText();
+        input_->setPlainText(edited.trimmed());
+        onSend();
+    }
+}
+
 void MainWindow::handleStandbyTranscript(const QString& rawText) {
     const auto normalized = normalizeVoiceTranscript(rawText);
 
@@ -5573,6 +5693,9 @@ void MainWindow::buildDashboardUi() {
 
         chatView_ = new QTextEdit(chatFrame);
         chatView_->setReadOnly(true);
+        chatView_->setContextMenuPolicy(Qt::CustomContextMenu);
+        QObject::connect(chatView_, &QTextEdit::customContextMenuRequested, this,
+                         [this](const QPoint& pos) { showChatMessageMenu(pos); });
         chatView_->setStyleSheet(
             "QTextEdit {"
             "  background-color: rgba(7, 11, 20, 165);"
@@ -5866,7 +5989,96 @@ auto* inputSection = new QFrame(chatFrame);
 
     settingsPage_ = new SettingsPage(workspaceStack_);
     settingsPageIndex_ = workspaceStack_->count();
-    workspaceStack_->addWidget(settingsPage_);  // index 9
+    workspaceStack_->addWidget(settingsPage_);
+
+    tasksPanel_ = new TasksPanel(workspaceStack_);
+    tasksPageIndex_ = workspaceStack_->count();
+    workspaceStack_->addWidget(tasksPanel_);
+    QObject::connect(tasksPanel_, &TasksPanel::addTaskRequested, this,
+                     [this](const QString& text, qint64 dueEpoch) {
+                         reminders_.push_back({text, dueEpoch, false});
+                         saveReminders();
+                         refreshTasksPanel();
+                         pushNotification(QStringLiteral("Task added: ") + text);
+                     });
+    QObject::connect(tasksPanel_, &TasksPanel::completeTaskRequested, this,
+                     [this](int idx) {
+                         if (idx >= 0 && idx < static_cast<int>(reminders_.size())) {
+                             const QString text = reminders_.at(idx).text;
+                             reminders_.erase(reminders_.begin() + idx);
+                             saveReminders();
+                             refreshTasksPanel();
+                             pushNotification(QStringLiteral("Task completed: ") + text);
+                         }
+                     });
+    QObject::connect(tasksPanel_, &TasksPanel::deleteTaskRequested, this,
+                     [this](int idx) {
+                         if (idx >= 0 && idx < static_cast<int>(reminders_.size())) {
+                             const QString text = reminders_.at(idx).text;
+                             reminders_.erase(reminders_.begin() + idx);
+                             saveReminders();
+                             refreshTasksPanel();
+                             pushNotification(QStringLiteral("Task deleted: ") + text);
+                         }
+                     });
+    QObject::connect(tasksPanel_, &TasksPanel::importIcsRequested, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Import calendar"), QDir::homePath(),
+            QStringLiteral("Calendar files (*.ics);;All files (*)"));
+        if (path.isEmpty()) {
+            return;
+        }
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            return;
+        }
+        const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+        int imported = 0;
+        QString pendingSummary;
+        qint64 pendingEpoch = 0;
+        auto finishEvent = [&]() {
+            if (!pendingSummary.isEmpty() && pendingEpoch > 0) {
+                reminders_.push_back({pendingSummary, pendingEpoch, false});
+                ++imported;
+            }
+            pendingSummary.clear();
+            pendingEpoch = 0;
+        };
+        for (const auto& rawLine : lines) {
+            const QString line = rawLine.trimmed();
+            if (line == QStringLiteral("BEGIN:VEVENT")) {
+                pendingSummary.clear();
+                pendingEpoch = 0;
+            } else if (line == QStringLiteral("END:VEVENT")) {
+                finishEvent();
+            } else if (line.startsWith(QStringLiteral("SUMMARY:"))) {
+                pendingSummary = line.mid(8).trimmed();
+            } else if (line.startsWith(QStringLiteral("DTSTART"))) {
+                const int colon = line.indexOf(QLatin1Char(':'));
+                if (colon > 0) {
+                    const QString value = line.mid(colon + 1).trimmed();
+                    const bool utc = value.endsWith(QLatin1Char('Z'));
+                    const QString digits = value.left(value.size() - (utc ? 1 : 0));
+                    QDateTime dt;
+                    if (digits.size() == 8) {
+                        dt.setDate(QDate::fromString(digits, QStringLiteral("yyyyMMdd")));
+                        dt.setTime(QTime(9, 0));
+                    } else {
+                        dt = QDateTime::fromString(digits, QStringLiteral("yyyyMMddTHHmmss"));
+                    }
+                    if (dt.isValid()) {
+                        if (utc) {
+                            dt.setTimeZone(QTimeZone::utc());
+                        }
+                        pendingEpoch = dt.toSecsSinceEpoch();
+                    }
+                }
+            }
+        }
+        saveReminders();
+        refreshTasksPanel();
+        pushNotification(QStringLiteral("Imported %1 calendar event(s)").arg(imported));
+    });  // index 9
 
     QObject::connect(workspaceTabBar_, &QTabBar::currentChanged, workspaceStack_,
                       &QStackedWidget::setCurrentIndex);
@@ -6085,6 +6297,11 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     QObject::connect(navSidebar_, &NavSidebar::navItemSelected, this, [this](const QString& id) {
         if (id == QStringLiteral("voice")) {
             startVoiceCapture();
+            return;
+        }
+        if (id == QStringLiteral("tasks")) {
+            workspaceStack_->setCurrentIndex(tasksPageIndex_);
+            refreshTasksPanel();
             return;
         }
         if (id == QStringLiteral("knowledge")) {
@@ -6489,6 +6706,21 @@ QString MainWindow::morningBriefingText() {
     return parts.join(QStringLiteral(". ")) + QStringLiteral(".");
 }
 
+void MainWindow::refreshTasksPanel() {
+    if (tasksPanel_ == nullptr) {
+        return;
+    }
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QList<TaskItemInfo> items;
+    for (int i = 0; i < static_cast<int>(reminders_.size()); ++i) {
+        const auto& r = reminders_.at(i);
+        items.append({r.text, r.due_epoch_secs, r.due_epoch_secs <= now, i});
+    }
+    std::sort(items.begin(), items.end(),
+              [](const TaskItemInfo& a, const TaskItemInfo& b) { return a.dueEpoch < b.dueEpoch; });
+    tasksPanel_->setTasks(items);
+}
+
 void MainWindow::refreshBatteryCacheAsync() {
     if (batteryProc_ != nullptr) {
         return;
@@ -6545,6 +6777,7 @@ if (statStrip_ != nullptr) {
     monitorPanel_->updateStats(snap);
 
     rightRail_->setTasks(reminderSummaries());
+    refreshTasksPanel();
     rightRail_->setMemoryFacts(recentLearnedFacts());
     rightRail_->setNotifications(recentNotifications());
     if (recentProjectsPanel_ != nullptr) {
