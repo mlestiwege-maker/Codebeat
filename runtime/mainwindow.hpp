@@ -8,6 +8,7 @@
 #include <QString>
 #include <QStringList>
 #include <QList>
+#include <QVector>
 #include <QSet>
 #include <QTimer>
 
@@ -211,6 +212,9 @@ private:
     void refreshWorkflowBuilder();
     void persistEnvValue(const QString& key, const QString& value);
     void refreshSettingsPickers();
+    void rebuildSemanticIndex();
+    QString semanticSearch(const QString& query) const;
+    QVector<float> embedTextViaOllama(const QString& text) const;
     void checkReminders();
     void appendVoiceAuditLog(const QString& command, const QString& outcome) const;
     void requestVoiceRoleBadgeRefresh();
@@ -401,6 +405,10 @@ private:
     QList<CustomWorkflowDef> customWorkflows_;
     QJsonObject workflowLastRun_;
     bool workflowLastRunLoaded_{false};
+    bool semanticIndexing_{false};
+    QString lastClipboardText_;
+    qint64 lastClipboardAtSecs_{0};
+    bool suppressClipboardWatch_{false};
     int tasksPageIndex_{-1};
     QWidget* briefingCard_{nullptr};
     QLabel* briefingText_{nullptr};

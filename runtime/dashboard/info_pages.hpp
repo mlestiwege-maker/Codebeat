@@ -58,6 +58,7 @@ public:
     void setWhisperModel(const QString& model);
     void setTtsSettings(const QString& engine, const QString& voice, const QString& style, int rate);
     void setWhisperStatus(const QString& text, bool busy);
+    void setSemanticStatus(const QString& text, bool busy = false);
 
 signals:
     void autoRefreshToggled(bool enabled);
@@ -70,6 +71,8 @@ signals:
     void ttsVoiceChanged(const QString& voice);
     void ttsStyleChanged(const QString& style);
     void ttsRateChanged(int rate);
+    void semanticIndexRequested();
+    void semanticPullRequested();
 
 private:
     QLabel* configLabel_{nullptr};
@@ -84,4 +87,7 @@ private:
     QComboBox* ttsVoiceCombo_{nullptr};
     QComboBox* ttsStyleCombo_{nullptr};
     QSpinBox* ttsRateSpin_{nullptr};
+    QLabel* semanticStatusLabel_{nullptr};
+    QPushButton* semanticRebuildBtn_{nullptr};
+    QPushButton* semanticPullBtn_{nullptr};
 };

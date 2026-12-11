@@ -41,6 +41,8 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QFileDialog>
+#include <QDirIterator>
+#include <QPointer>
 #include <QFileSystemWatcher>
 #include <QUuid>
 #include <QMenu>
@@ -1260,11 +1262,263 @@ QString MainWindow::ocrScreen() const {
     return runOcr(shotPath);
 }
 
+QVector<float> MainWindow::embedTextViaOllama(const QString& text) const {
+    if (!ollama_enabled_ || text.trimmed().isEmpty()) {
+        return {};
+    }
+    const QString baseUrl = ollama_base_url_.trimmed().isEmpty()
+        ? QStringLiteral("http://localhost:11434")
+        : ollama_base_url_.trimmed();
+    const QString endpoint = baseUrl.endsWith(QLatin1Char('/'))
+        ? baseUrl + QLatin1String("api/embeddings")
+        : baseUrl + QLatin1String("/api/embeddings");
+    QJsonObject payload;
+    payload.insert(QStringLiteral("model"), QStringLiteral("nomic-embed-text"));
+    payload.insert(QStringLiteral("prompt"), text);
+    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+
+    QProcess proc;
+    proc.start(QStringLiteral("curl"),
+               {QStringLiteral("--silent"), QStringLiteral("--show-error"), QStringLiteral("--fail"),
+                QStringLiteral("--max-time"), QStringLiteral("60"),
+                QStringLiteral("-H"), QStringLiteral("Content-Type: application/json"),
+                QStringLiteral("--data-binary"), QStringLiteral("@-"), endpoint});
+    if (!proc.waitForStarted(2000)) {
+        return {};
+    }
+    proc.write(body);
+    proc.closeWriteChannel();
+    if (!proc.waitForFinished(65000)) {
+        proc.kill();
+        return {};
+    }
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        return {};
+    }
+    QJsonParseError err;
+    const auto doc = QJsonDocument::fromJson(proc.readAllStandardOutput(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+    QVector<float> out;
+    for (const auto& v : doc.object().value(QStringLiteral("embedding")).toArray()) {
+        out.append(static_cast<float>(v.toDouble()));
+    }
+    return out;
+}
+
+QString MainWindow::semanticSearch(const QString& query) const {
+    const QString indexPath = codebeatRootDir() + "/data/processed/semantic_index.json";
+    QFile f(indexPath);
+    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return {};
+    }
+    QJsonParseError err;
+    const auto doc = QJsonDocument::fromJson(f.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+    const QJsonArray chunks = doc.object().value(QStringLiteral("chunks")).toArray();
+    if (chunks.isEmpty()) {
+        return {};
+    }
+    const QVector<float> q = embedTextViaOllama(query);
+    if (q.isEmpty()) {
+        return {};
+    }
+    auto norm = [](const QVector<float>& v) {
+        double s = 0;
+        for (float x : v) {
+            s += static_cast<double>(x) * x;
+        }
+        return std::sqrt(s);
+    };
+    const double qNorm = norm(q);
+    if (qNorm <= 0) {
+        return {};
+    }
+    struct Scored {
+        double score{0};
+        QString path;
+        QString text;
+    };
+    QList<Scored> scored;
+    for (const auto& v : chunks) {
+        const auto o = v.toObject();
+        QVector<float> emb;
+        for (const auto& e : o.value(QStringLiteral("embedding")).toArray()) {
+            emb.append(static_cast<float>(e.toDouble()));
+        }
+        if (emb.size() != q.size()) {
+            continue;
+        }
+        double dot = 0;
+        for (qsizetype i = 0; i < q.size(); ++i) {
+            dot += static_cast<double>(q.at(i)) * emb.at(i);
+        }
+        const double eNorm = norm(emb);
+        if (eNorm <= 0) {
+            continue;
+        }
+        const double score = dot / (qNorm * eNorm);
+        if (score > 0.35) {
+            scored.append({score, o.value(QStringLiteral("path")).toString(),
+                           o.value(QStringLiteral("text")).toString()});
+        }
+    }
+    if (scored.isEmpty()) {
+        return {};
+    }
+    std::sort(scored.begin(), scored.end(),
+              [](const Scored& a, const Scored& b) { return a.score > b.score; });
+    if (scored.size() > 5) {
+        scored = scored.mid(0, 5);
+    }
+    QString out = QStringLiteral("Semantic matches for \u201c%1\u201d:\n").arg(query);
+    for (const auto& sItem : scored) {
+        QString snippet = sItem.text.simplified();
+        if (snippet.size() > 260) {
+            snippet = snippet.left(257) + QStringLiteral("…");
+        }
+        out += QStringLiteral("\n• %1 (%2): %3")
+                   .arg(sItem.path)
+                   .arg(QString::number(sItem.score, 'f', 2))
+                   .arg(snippet);
+    }
+    return out;
+}
+
+void MainWindow::rebuildSemanticIndex() {
+    if (semanticIndexing_) {
+        return;
+    }
+    semanticIndexing_ = true;
+    if (settingsPage_ != nullptr) {
+        settingsPage_->setSemanticStatus(QStringLiteral("Indexing documents…"), true);
+    }
+    const QString root = codebeatRootDir();
+    const QString home = QDir::homePath();
+    QPointer<MainWindow> self(this);
+    auto indexFuture = QtConcurrent::run([self, root, home]() {
+        QList<QFileInfo> candidates;
+        auto collect = [&candidates](const QString& path, bool recursive) {
+            if (!QDir(path).exists()) {
+                return;
+            }
+            QDirIterator it(path, {QStringLiteral("*.txt"), QStringLiteral("*.md"), QStringLiteral("*.json")},
+                            QDir::Files | QDir::NoSymLinks,
+                            recursive ? QDirIterator::Subdirectories : QDirIterator::IteratorFlags(0));
+            while (it.hasNext()) {
+                const QFileInfo fi(it.next());
+                if (fi.size() <= 256 * 1024) {
+                    candidates.append(fi);
+                }
+            }
+        };
+        collect(root + QStringLiteral("/data/raw/knowledge"), false);
+        collect(root + QStringLiteral("/memory"), false);
+        collect(home + QStringLiteral("/Documents"), true);
+        const QFileInfo corpus(root + QStringLiteral("/data/raw/corpus.txt"));
+        if (corpus.exists()) {
+            candidates.append(corpus);
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const QFileInfo& a, const QFileInfo& b) { return a.lastModified() > b.lastModified(); });
+        if (candidates.size() > 60) {
+            candidates = candidates.mid(0, 60);
+        }
+
+        struct Chunk {
+            QString path;
+            QString text;
+            QVector<float> embedding;
+        };
+        QList<Chunk> chunks;
+        for (const auto& fi : candidates) {
+            if (chunks.size() >= 150 || !self) {
+                break;
+            }
+            QFile f(fi.absoluteFilePath());
+            if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                continue;
+            }
+            const QString content = QString::fromUtf8(f.readAll());
+            f.close();
+            QString displayPath = fi.absoluteFilePath();
+            if (displayPath.startsWith(home + QLatin1Char('/'))) {
+                displayPath = QStringLiteral("~/") + displayPath.mid(home.size() + 1);
+            }
+            for (int start = 0; start < content.size() && chunks.size() < 150; start += 1000) {
+                const QString chunkText = content.mid(start, 1200).trimmed();
+                if (chunkText.size() < 80) {
+                    continue;
+                }
+                const int done = chunks.size();
+                QMetaObject::invokeMethod(self.data(), [self, done]() {
+                    if (self && self->settingsPage_ != nullptr) {
+                        self->settingsPage_->setSemanticStatus(QStringLiteral("Indexing chunk %1…").arg(done + 1), true);
+                    }
+                }, Qt::QueuedConnection);
+                QVector<float> emb = self ? self->embedTextViaOllama(chunkText) : QVector<float>{};
+                if (emb.isEmpty()) {
+                    continue;
+                }
+                chunks.append({displayPath, chunkText.left(600), emb});
+            }
+        }
+
+        if (!self) {
+            return;
+        }
+        bool stored = false;
+        if (!chunks.isEmpty()) {
+            QJsonArray arr;
+            for (const auto& ch : chunks) {
+                QJsonObject o;
+                o.insert(QStringLiteral("path"), ch.path);
+                o.insert(QStringLiteral("text"), ch.text);
+                QJsonArray embArr;
+                for (float value : ch.embedding) {
+                    embArr.append(static_cast<double>(value));
+                }
+                o.insert(QStringLiteral("embedding"), embArr);
+                arr.append(o);
+            }
+            QJsonObject rootObj;
+            rootObj.insert(QStringLiteral("model"), QStringLiteral("nomic-embed-text"));
+            rootObj.insert(QStringLiteral("chunks"), arr);
+            QSaveFile out(root + QStringLiteral("/data/processed/semantic_index.json"));
+            if (out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                out.write(QJsonDocument(rootObj).toJson(QJsonDocument::Compact));
+                stored = out.commit();
+            }
+        }
+        const int count = chunks.size();
+        QMetaObject::invokeMethod(self.data(), [self, count, stored]() {
+            if (!self) {
+                return;
+            }
+            self->semanticIndexing_ = false;
+            if (self->settingsPage_ != nullptr) {
+                self->settingsPage_->setSemanticStatus(
+                    stored ? QStringLiteral("Index ready: %1 chunks").arg(count)
+                           : QStringLiteral("Embedding model unavailable — pull nomic-embed-text first (Settings → Document Search)"),
+                    false);
+            }
+            if (stored) {
+                self->pushNotification(QStringLiteral("Document index ready: %1 chunks").arg(count));
+            }
+        }, Qt::QueuedConnection);
+    });
+    (void)indexFuture;
+}
+
 QString MainWindow::searchDocuments(const QString& query) const {
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir d(appDir);
-    d.cdUp();
-    const auto docsDir = d.absoluteFilePath("data/raw/knowledge");
+    const QString semantic = semanticSearch(query);
+    if (!semantic.isEmpty()) {
+        return semantic;
+    }
+    const auto docsDir = codebeatRootDir() + "/data/raw/knowledge";
 
     QDir dir(docsDir);
     if (!dir.exists()) {
@@ -3441,7 +3695,9 @@ void MainWindow::showChatMessageMenu(const QPoint& pos) {
     }
     QAction* chosen = menu.exec(chatView_->mapToGlobal(pos));
     if (chosen == copyAct) {
+        suppressClipboardWatch_ = true;
         QApplication::clipboard()->setText(text);
+        suppressClipboardWatch_ = false;
     } else if (chosen == regenAct) {
         const QString userText = regenAct->property("userText").toString();
         const int truncatePos = regenAct->property("truncatePos").toInt();
@@ -3737,7 +3993,8 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
         return ok ? ("Opening " + app + ".") : ("I couldn't open '" + app + "'.");
     }
 
-    if (lowered.startsWith("search ") && lowered.size() > 7) {
+    if (lowered.startsWith("search ") && lowered.size() > 7 &&
+        !lowered.startsWith("search documents") && !lowered.startsWith("search docs")) {
         handled = true;
         const auto query = text.mid(7).trimmed();
         const auto encoded = QString(query).replace(" ", "+");
@@ -4972,6 +5229,52 @@ if (lowered == "charts" || lowered == "list charts") {
         return "Always. Keep going — we’re making great progress.";
     }
 
+    if (lowered == "explain clipboard" || lowered == "explain copied text" || lowered == "explain clipboard content") {
+        handled = true;
+        const QString clip = lastClipboardText_.trimmed();
+        if (clip.isEmpty()) {
+            return "Clipboard is empty, Sir — copy some text or code first.";
+        }
+        const QString r = ollamaChatWithTools(QStringLiteral("Explain this copied content clearly and helpfully, in detail:\n\n") + clip.left(6000));
+        return r.isEmpty() ? QStringLiteral("Local AI is off — enable Ollama to explain clipboard content, Sir.") : r;
+    }
+    if (lowered == "summarize clipboard") {
+        handled = true;
+        const QString clip = lastClipboardText_.trimmed();
+        if (clip.isEmpty()) {
+            return "Clipboard is empty, Sir — copy some text first.";
+        }
+        const QString r = ollamaChatWithTools(QStringLiteral("Summarize this copied content clearly and concisely:\n\n") + clip.left(6000));
+        return r.isEmpty() ? QStringLiteral("Local AI is off — enable Ollama to summarize clipboard content, Sir.") : r;
+    }
+    if (lowered == "make a task from this" || lowered == "task from clipboard" || lowered == "clipboard to task") {
+        handled = true;
+        const QString clip = lastClipboardText_.trimmed();
+        if (clip.isEmpty()) {
+            return "Clipboard is empty, Sir — copy the task text first.";
+        }
+        QString firstLine = clip.section(QLatin1Char('\n'), 0, 0).trimmed();
+        if (firstLine.size() > 80) {
+            firstLine = firstLine.left(77) + QStringLiteral("…");
+        }
+        const qint64 due = QDateTime(QDate::currentDate().addDays(1), QTime(9, 0)).toSecsSinceEpoch();
+        reminders_.push_back({firstLine, due, false});
+        saveReminders();
+        QMetaObject::invokeMethod(this, [this]() { refreshTasksPanel(); }, Qt::QueuedConnection);
+        pushNotification(QStringLiteral("Task created from clipboard"));
+        return QStringLiteral("Task created for tomorrow 09:00: ") + firstLine;
+    }
+    if (lowered == "search clipboard") {
+        handled = true;
+        const QString clip = lastClipboardText_.trimmed();
+        if (clip.isEmpty()) {
+            return "Clipboard is empty, Sir — copy something to search for first.";
+        }
+        const QString q = clip.section(QLatin1Char('\n'), 0, 0).trimmed().left(100).replace(QLatin1Char(' '), QLatin1Char('+'));
+        QProcess::startDetached("xdg-open", {"https://www.google.com/search?q=" + q});
+        return "Searching the web for your clipboard text, Sir.";
+    }
+
     if (ollama_enabled_) {
         const auto localReply = ollamaChatWithTools(text);
         if (!localReply.isEmpty()) {
@@ -5117,6 +5420,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
                          knownDownloadFiles_ = current;
                      });
     loadCustomWorkflows();
+    QTimer::singleShot(30000, this, [this]() {
+        if (!QFileInfo::exists(codebeatRootDir() + "/data/processed/semantic_index.json")) {
+            rebuildSemanticIndex();
+        }
+    });
     loadReminders();
     buildDashboardUi();
     loadChat();
@@ -5932,6 +6240,22 @@ void MainWindow::buildDashboardUi() {
         chatView_->setContextMenuPolicy(Qt::CustomContextMenu);
         QObject::connect(chatView_, &QTextEdit::customContextMenuRequested, this,
                          [this](const QPoint& pos) { showChatMessageMenu(pos); });
+        QObject::connect(QApplication::clipboard(), &QClipboard::dataChanged, this, [this]() {
+            if (suppressClipboardWatch_) {
+                return;
+            }
+            const QString text = QApplication::clipboard()->text().trimmed();
+            if (text.size() < 40) {
+                return;
+            }
+            const qint64 now = QDateTime::currentSecsSinceEpoch();
+            if (text == lastClipboardText_ || now - lastClipboardAtSecs_ < 2) {
+                return;
+            }
+            lastClipboardText_ = text;
+            lastClipboardAtSecs_ = now;
+            pushNotification(QStringLiteral("Clipboard ready — say 'explain clipboard' or 'summarize clipboard', Sir"));
+        });
         chatView_->setStyleSheet(
             "QTextEdit {"
             "  background-color: rgba(7, 11, 20, 165);"
@@ -6607,6 +6931,10 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         };
         if (tabForNav.contains(id)) {
             workspaceTabBar_->setCurrentIndex(tabForNav.value(id));
+            // Direct-stack pages (Settings/Tasks/…) bypass the hidden tab
+            // bar, so its index can already be 0 while another page shows —
+            // setCurrentIndex(0) then emits no signal. Always sync directly.
+            workspaceStack_->setCurrentIndex(tabForNav.value(id));
             if (id == "terminal") {
                 // Put the caret in the shell so the user can type right away.
                 focusEmbeddedTerminal();
@@ -6785,6 +7113,32 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         tts_rate_ = rate;
         persistEnvValue(QStringLiteral("CODEBEAT_TTS_RATE"), QString::number(rate));
     });
+    QObject::connect(settingsPage_, &SettingsPage::semanticIndexRequested, this,
+                     [this]() { rebuildSemanticIndex(); });
+    QObject::connect(settingsPage_, &SettingsPage::semanticPullRequested, this,
+                     [this]() {
+                         if (settingsPage_ == nullptr) {
+                             return;
+                         }
+                         settingsPage_->setSemanticStatus(QStringLiteral("Pulling nomic-embed-text (274 MB)…"), true);
+                         auto* proc = new QProcess(this);
+                         QObject::connect(proc, &QProcess::finished, this,
+                                          [this, proc](int code, QProcess::ExitStatus status) {
+                                              const bool ok = status == QProcess::NormalExit && code == 0;
+                                              if (settingsPage_ != nullptr) {
+                                                  settingsPage_->setSemanticStatus(
+                                                      ok ? QStringLiteral("✓ nomic-embed-text ready — click Rebuild index")
+                                                         : QStringLiteral("Pull failed — check connection / ollama"),
+                                                      false);
+                                              }
+                                              proc->deleteLater();
+                                              if (ok) {
+                                                  refreshSettingsPickers();
+                                              }
+                                          });
+                         proc->start(QStringLiteral("ollama"),
+                                     {QStringLiteral("pull"), QStringLiteral("nomic-embed-text")});
+                     });
 
     // Real system stats: poll every 2s and push into every widget that
     // renders them (stat strip, right rail, status bar, monitor tab).
@@ -6872,6 +7226,22 @@ void MainWindow::refreshSettingsPickers() {
                          }
                          if (settingsPage_ != nullptr) {
                              settingsPage_->setAiModels(models, ollama_model_);
+                             const bool hasEmbedModel = models.contains(QStringLiteral("nomic-embed-text"));
+                             int chunkCount = 0;
+                             QFile idxFile(codebeatRootDir() + "/data/processed/semantic_index.json");
+                             if (idxFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                                 QJsonParseError idxErr;
+                                 const auto idxDoc = QJsonDocument::fromJson(idxFile.readAll(), &idxErr);
+                                 if (idxErr.error == QJsonParseError::NoError && idxDoc.isObject()) {
+                                     chunkCount = idxDoc.object().value(QStringLiteral("chunks")).toArray().size();
+                                 }
+                             }
+                             settingsPage_->setSemanticStatus(
+                                 !hasEmbedModel
+                                     ? QStringLiteral("Embedding model not installed — Pull to enable semantic search")
+                                     : (chunkCount > 0 ? QStringLiteral("Index ready: %1 chunks").arg(chunkCount)
+                                                       : QStringLiteral("No index yet — click Rebuild index")),
+                                 false);
                          }
                          ollamaProc->deleteLater();
                      });

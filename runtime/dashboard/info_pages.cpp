@@ -92,6 +92,25 @@ void LogsPage::setLogText(const QString& text) {
     view_->verticalScrollBar()->setValue(view_->verticalScrollBar()->maximum());
 }
 
+
+namespace {
+QString pillButtonStyle() {
+    return QStringLiteral(
+        "QPushButton { background-color: rgba(2,132,199,160); color: #ffffff; border: 1px solid rgba(56,189,248,130);"
+        " border-radius: 9px; padding: 6px 14px; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; }"
+        "QPushButton:hover { background-color: rgba(2,160,220,190); }"
+        "QPushButton:disabled { background-color: rgba(30,41,59,180); color: #64748b; }");
+}
+QString pillSecondaryStyle() {
+    return QStringLiteral(
+        "QPushButton { background-color: rgba(255,255,255,14); color: #c3d4e8; border: 1px solid rgba(255,255,255,42);"
+        " border-radius: 9px; padding: 6px 14px; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; }"
+        "QPushButton:hover { background-color: rgba(255,255,255,30); color: #ffffff; }"
+        "QPushButton:disabled { background-color: rgba(30,41,59,180); color: #64748b; }");
+}
+}  // namespace
+
+
 SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -249,6 +268,30 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
                          [this](int v) { emit ttsRateChanged(v); });
     }
 
+    addGroupTitle(QStringLiteral("DOCUMENT SEARCH (SEMANTIC)"));
+    semanticStatusLabel_ = new QLabel(QStringLiteral("Checking index…"), card);
+    semanticStatusLabel_->setStyleSheet(mutedLabel());
+    semanticStatusLabel_->setWordWrap(true);
+    cardLayout->addWidget(semanticStatusLabel_);
+    {
+        auto* semRow = new QHBoxLayout();
+        semRow->setSpacing(8);
+        semanticRebuildBtn_ = new QPushButton(QStringLiteral("Rebuild index"), card);
+        semanticRebuildBtn_->setCursor(Qt::PointingHandCursor);
+        semanticRebuildBtn_->setStyleSheet(pillButtonStyle());
+        QObject::connect(semanticRebuildBtn_, &QPushButton::clicked, this,
+                         [this]() { emit semanticIndexRequested(); });
+        semRow->addWidget(semanticRebuildBtn_);
+        semanticPullBtn_ = new QPushButton(QStringLiteral("Pull embedding model (274 MB, free)"), card);
+        semanticPullBtn_->setCursor(Qt::PointingHandCursor);
+        semanticPullBtn_->setStyleSheet(pillSecondaryStyle());
+        QObject::connect(semanticPullBtn_, &QPushButton::clicked, this,
+                         [this]() { emit semanticPullRequested(); });
+        semRow->addWidget(semanticPullBtn_);
+        semRow->addStretch();
+        cardLayout->addLayout(semRow);
+    }
+
     auto* sep = new QFrame(card);
     sep->setFrameShape(QFrame::HLine);
     sep->setStyleSheet(QString("background-color: %1; max-height: 1px; border: none;").arg(kBorder));
@@ -335,6 +378,18 @@ void SettingsPage::setTtsSettings(const QString& engine, const QString& voice, c
         ttsRateSpin_->blockSignals(true);
         ttsRateSpin_->setValue(rate);
         ttsRateSpin_->blockSignals(false);
+    }
+}
+
+void SettingsPage::setSemanticStatus(const QString& text, bool busy) {
+    if (semanticStatusLabel_ != nullptr) {
+        semanticStatusLabel_->setText(text);
+    }
+    if (semanticRebuildBtn_ != nullptr) {
+        semanticRebuildBtn_->setEnabled(!busy);
+    }
+    if (semanticPullBtn_ != nullptr) {
+        semanticPullBtn_->setEnabled(!busy);
     }
 }
 
