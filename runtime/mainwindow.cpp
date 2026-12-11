@@ -909,11 +909,75 @@ QString MainWindow::whatWasIWorkingOn(const QString& when) const {
     return "On " + targetIso + ", here's what I have logged:\n" + matches.join("\n");
 }
 
-QString MainWindow::resolvePythonBin() const {
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir d(appDir);
+QString MainWindow::codebeatRootDir() const {
+    const QString fromEnv = qEnvironmentVariable("CODEBEAT_ROOT").trimmed();
+    if (!fromEnv.isEmpty() && QFileInfo::exists(fromEnv + "/voice_recognize.sh")) {
+        return fromEnv;
+    }
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 5; ++i) {
+        if (QFileInfo::exists(dir.absoluteFilePath("voice_recognize.sh"))) {
+            return dir.absolutePath();
+        }
+        if (!dir.cdUp()) {
+            break;
+        }
+    }
+    QDir cwd(QDir::current());
+    for (int i = 0; i < 5; ++i) {
+        if (QFileInfo::exists(cwd.absoluteFilePath("voice_recognize.sh"))) {
+            return cwd.absolutePath();
+        }
+        if (!cwd.cdUp()) {
+            break;
+        }
+    }
+    QDir d(QCoreApplication::applicationDirPath());
     d.cdUp();
-    const QString rootDir = d.absolutePath();
+    return d.absolutePath();
+}
+
+void MainWindow::loadWakeAliases() {
+    wake_aliases_.clear();
+    QString raw = qEnvironmentVariable("CODEBEAT_WAKE_ALIASES").trimmed();
+    if (raw.isEmpty()) {
+        QFile f(codebeatRootDir() + "/.env");
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!f.atEnd()) {
+                const auto line = QString::fromUtf8(f.readLine()).trimmed();
+                if (line.startsWith("CODEBEAT_WAKE_ALIASES=")) {
+                    raw = line.mid(line.indexOf('=') + 1).trimmed();
+                    raw.remove('"');
+                    break;
+                }
+            }
+        }
+    }
+    const auto addAlias = [this](const QString& alias) {
+        const auto a = alias.trimmed();
+        if (a.isEmpty()) {
+            return;
+        }
+        for (const auto& existing : wake_aliases_) {
+            if (existing.compare(a, Qt::CaseInsensitive) == 0) {
+                return;
+            }
+        }
+        wake_aliases_.push_back(a);
+    };
+    if (!raw.isEmpty()) {
+        for (const auto& part : raw.split(',')) {
+            addAlias(part);
+        }
+    }
+    for (const char* def : {"codebeat", "hey codebeat", "hello codebeat", "ok codebeat",
+                            "okay codebeat", "hello friend"}) {
+        addAlias(QString::fromLatin1(def));
+    }
+}
+
+QString MainWindow::resolvePythonBin() const {
+    const QString rootDir = codebeatRootDir();
 
     const QString venvLocal = rootDir + "/.venv/bin/python";
     const QString venvParent = rootDir + "/../.venv/bin/python";
@@ -1974,6 +2038,9 @@ void MainWindow::speakText(const QString& text) {
     activeSpeechProcess_ = speechProc;
     voice_speaking_in_progress_ = true;
     updateVoiceModeBadge();
+    // Deaf while speaking: otherwise the mic hears our own voice and the
+    // wake-word logic fires on ourselves.
+    pauseVoiceServer(true);
 
     QObject::connect(speechProc, &QProcess::finished, this,
                      [this, speechProc](int, QProcess::ExitStatus) {
@@ -1981,6 +2048,7 @@ void MainWindow::speakText(const QString& text) {
                             activeSpeechProcess_ = nullptr;
                             voice_speaking_in_progress_ = false;
                             updateVoiceModeBadge();
+                            pauseVoiceServer(false);
                          }
                          speechProc->deleteLater();
                      });
@@ -1991,6 +2059,7 @@ void MainWindow::speakText(const QString& text) {
                             activeSpeechProcess_ = nullptr;
                             voice_speaking_in_progress_ = false;
                             updateVoiceModeBadge();
+                            pauseVoiceServer(false);
                          }
                          speechProc->deleteLater();
                      });
@@ -2034,9 +2103,9 @@ void MainWindow::speakText(const QString& text) {
         "  local text=\"$1\"; "
         "  has spd-say || return 1; "
         "  if [[ -n \"$voice\" ]]; then "
-        "    spd-say \"--rate=$rate\" \"--voice=$voice\" \"$text\" >/dev/null 2>&1; return $?; "
+        "    spd-say \"--wait\" \"--rate=$rate\" \"--voice=$voice\" \"$text\" >/dev/null 2>&1; return $?; "
         "  fi; "
-        "  spd-say \"--rate=$rate\" \"$text\" >/dev/null 2>&1; return $?; "
+        "  spd-say \"--wait\" \"--rate=$rate\" \"$text\" >/dev/null 2>&1; return $?; "
         "}; "
         ""
         "try_espeak_ng() { "
@@ -2104,6 +2173,7 @@ void MainWindow::speakText(const QString& text) {
             activeSpeechProcess_ = nullptr;
             voice_speaking_in_progress_ = false;
             updateVoiceModeBadge();
+            pauseVoiceServer(false);
         }
         speechProc->deleteLater();
     }
@@ -2316,36 +2386,55 @@ void MainWindow::focusChatInput() {
 }
 
 QString MainWindow::captureVoiceCommand() {
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir d(appDir);
-    d.cdUp(); // from build_gui -> project root
-    const QString scriptPath = d.absoluteFilePath("voice_recognize.sh");
-
+    const QString rootDir = codebeatRootDir();
     QProcess proc;
-    proc.start(scriptPath, {});
-    if (!proc.waitForFinished(300000)) {
+    proc.setWorkingDirectory(rootDir);
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("CODEBEAT_VOICE_ONCE_TIMEOUT_S", "12");
+    proc.setProcessEnvironment(env);
+    const QString overrideCmd = qEnvironmentVariable("CODEBEAT_VOICE_SERVER_CMD").trimmed();
+    if (!overrideCmd.isEmpty()) {
+        proc.setProgram(overrideCmd);
+    } else {
+        proc.setProgram(resolvePythonBin());
+        proc.setArguments({rootDir + "/runtime/voice_server.py", "--once"});
+    }
+    proc.start();
+    if (!proc.waitForStarted(5000)) {
+        return "__VOICE_ERROR__Voice server failed to start (" + proc.errorString() + ")";
+    }
+    if (!proc.waitForFinished(45000)) {
         proc.kill();
         return "__VOICE_ERROR__Voice capture timed out";
     }
 
-    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
-        const auto err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
-        const auto out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
-        QString reason;
-        if (!err.isEmpty()) {
-            const auto lines = err.split('\n', Qt::SkipEmptyParts);
-            reason = lines.isEmpty() ? err : lines.back().trimmed();
-        } else if (!out.isEmpty()) {
-            const auto lines = out.split('\n', Qt::SkipEmptyParts);
-            reason = lines.isEmpty() ? out : lines.back().trimmed();
-        } else {
-            reason = "Voice recognition failed";
+    QString transcript;
+    QString errorMsg;
+    const auto out = QString::fromUtf8(proc.readAllStandardOutput());
+    for (const auto& line : out.split('\n', Qt::SkipEmptyParts)) {
+        const auto trimmed = line.trimmed();
+        QJsonParseError parseErr;
+        const auto doc = QJsonDocument::fromJson(trimmed.toUtf8(), &parseErr);
+        if (parseErr.error == QJsonParseError::NoError && doc.isObject()) {
+            const auto obj = doc.object();
+            if (obj.value(QStringLiteral("event")).toString() == QStringLiteral("transcript")) {
+                transcript = obj.value(QStringLiteral("text")).toString().trimmed();
+            } else if (obj.value(QStringLiteral("event")).toString() == QStringLiteral("error")) {
+                errorMsg = obj.value(QStringLiteral("message")).toString().trimmed();
+            }
+        } else if (transcript.isEmpty()) {
+            transcript = trimmed;
         }
-        return "__VOICE_ERROR__" + reason.left(170);
     }
-
-    const auto out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
-    return out;
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
+        if (errorMsg.isEmpty()) {
+            const auto err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
+            const auto lines = err.split('\n', Qt::SkipEmptyParts);
+            errorMsg = lines.isEmpty() ? QStringLiteral("Voice recognition failed") : lines.back().trimmed();
+        }
+        return "__VOICE_ERROR__" + errorMsg.left(170);
+    }
+    return transcript;
 }
 
 void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::ExitStatus exitStatus) {
@@ -2369,24 +2458,38 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
         const auto err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
         const auto out = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
         QString reason;
-        if (!err.isEmpty()) {
+        // voice_server --once reports failures as a JSON error event on stdout.
+        for (const auto& line : out.split('\n', Qt::SkipEmptyParts)) {
+            QJsonParseError parseErr;
+            const auto doc = QJsonDocument::fromJson(line.trimmed().toUtf8(), &parseErr);
+            if (parseErr.error == QJsonParseError::NoError && doc.isObject() &&
+                doc.object().value(QStringLiteral("event")).toString() == QStringLiteral("error")) {
+                reason = doc.object().value(QStringLiteral("message")).toString().trimmed();
+            }
+        }
+        if (reason.isEmpty() && !err.isEmpty()) {
             const auto lines = err.split('\n', Qt::SkipEmptyParts);
             reason = lines.isEmpty() ? err : lines.back().trimmed();
-        } else if (!out.isEmpty()) {
+        } else if (reason.isEmpty() && !out.isEmpty()) {
             const auto lines = out.split('\n', Qt::SkipEmptyParts);
             reason = lines.isEmpty() ? out : lines.back().trimmed();
-        } else {
+        }
+        if (reason.isEmpty()) {
             reason = "Voice recognition failed";
         }
         if (chatView_ != nullptr) {
             chatView_->append(QString("<span style='color:#ffcc66;'>Codebeat:</span> %1").arg(reason.left(220)));
         }
         proc->deleteLater();
+        pauseVoiceServer(false);
+        playListenBeep(440);
         return;
     }
 
     const auto heard = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
     proc->deleteLater();
+    pauseVoiceServer(false);
+    playListenBeep(660);
 
     if (heard.isEmpty()) {
         if (chatView_ != nullptr) {
@@ -2427,6 +2530,7 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
     requestVoiceRoleBadgeRefresh();
     pushNotification("Voice: " + normalized);
 
+    current_send_from_voice_ = true;
     onSend();
 }
 
@@ -2436,12 +2540,13 @@ void MainWindow::startVoiceCapture() {
         return;
     }
 
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir d(appDir);
-    d.cdUp();
-    const QString scriptPath = d.absoluteFilePath("voice_recognize.sh");
+    const QString rootDir = codebeatRootDir();
 
     auto* proc = new QProcess(this);
+    proc->setWorkingDirectory(rootDir);
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("CODEBEAT_VOICE_ONCE_TIMEOUT_S", "12");
+    proc->setProcessEnvironment(env);
     activeVoiceProcess_ = proc;
     voiceCaptureInProgress_ = true;
 
@@ -2472,7 +2577,7 @@ void MainWindow::startVoiceCapture() {
                      });
 
     // Hard watchdog to avoid indefinite "Listening..." state on stuck backend.
-    QTimer::singleShot(90000, this, [this, proc]() {
+    QTimer::singleShot(45000, this, [this, proc]() {
         if (!voiceCaptureInProgress_ || proc != activeVoiceProcess_) {
             return;
         }
@@ -2482,8 +2587,77 @@ void MainWindow::startVoiceCapture() {
         }
     });
 
-    proc->start(scriptPath, {});
+    // Pause the continuous listener so both processes don't transcribe the
+    // same speech, then ding: speak right after the beep. Capture ends on
+    // its own when you stop talking (VAD), no fixed window to race against.
+    pauseVoiceServer(true);
+    playListenBeep(880);
+    const QString overrideCmd = qEnvironmentVariable("CODEBEAT_VOICE_SERVER_CMD").trimmed();
+    if (!overrideCmd.isEmpty()) {
+        proc->setProgram(overrideCmd);
+    } else {
+        proc->setProgram(resolvePythonBin());
+        proc->setArguments({rootDir + "/runtime/voice_server.py", "--once"});
+    }
+    proc->start();
 }
+
+namespace {
+
+int wakeEditDistance(const QString& a, const QString& b) {
+    const int n = a.size();
+    const int m = b.size();
+    std::vector<std::vector<int>> d(n + 1, std::vector<int>(m + 1, 0));
+    for (int i = 0; i <= n; ++i) d[i][0] = i;
+    for (int j = 0; j <= m; ++j) d[0][j] = j;
+    for (int i = 1; i <= n; ++i) {
+        for (int j = 1; j <= m; ++j) {
+            const int cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+            d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost});
+        }
+    }
+    return d[n][m];
+}
+
+// Whisper (tiny) routinely hears the wake word as "code beat",
+// "clickobeat", "code-beat", "coldbeat", ... Exact substring checks miss
+// most of those, so a token counts as the wake word when it is close to
+// "codebeat" — with the "beat" suffix requirement keeping false
+// positives (e.g. "complete", "update") out.
+bool tokenLooksLikeWakeWord(const QString& token) {
+    if (token == QStringLiteral("codebeat")) {
+        return true;
+    }
+    if (token.size() < 6) {
+        return false;
+    }
+    if (token.contains(QStringLiteral("codebeat"))) {
+        return true;
+    }
+    if (token.endsWith(QStringLiteral("beat")) && wakeEditDistance(token, QStringLiteral("codebeat")) <= 4) {
+        return true;
+    }
+    // Shape fallback for far mis-hearings like "clickobeat" (edit distance
+    // 5): a c-initial token shaped c…o…beat. The leading-c requirement
+    // keeps unrelated -beat words ("heartbeat", "upbeat") from triggering.
+    static const QRegularExpression shapeRx(QStringLiteral("^c[a-z]{0,5}o[a-z]{0,3}beat$"));
+    if (token.size() <= 12 && shapeRx.match(token).hasMatch()) {
+        return true;
+    }
+    return wakeEditDistance(token, QStringLiteral("codebeat")) <= 2;
+}
+
+QStringList alphaTokensOf(const QString& text) {
+    QStringList tokens;
+    const QRegularExpression rx(QStringLiteral("[a-z']+"));
+    auto it = rx.globalMatch(text);
+    while (it.hasNext()) {
+        tokens.push_back(it.next().captured(0));
+    }
+    return tokens;
+}
+
+}  // namespace
 
 bool MainWindow::isWakePhrase(const QString& text) const {
     const auto lowered = text.trimmed().toLower();
@@ -2492,6 +2666,11 @@ bool MainWindow::isWakePhrase(const QString& text) const {
     }
     for (const auto& alias : wake_aliases_) {
         if (!alias.trimmed().isEmpty() && lowered.contains(alias.trimmed().toLower())) {
+            return true;
+        }
+    }
+    for (const auto& token : alphaTokensOf(lowered)) {
+        if (tokenLooksLikeWakeWord(token)) {
             return true;
         }
     }
@@ -2515,6 +2694,39 @@ QString MainWindow::stripWakePrefix(const QString& text) const {
             return trimmed.mid(m.capturedLength()).trimmed();
         }
     }
+
+    // Fuzzy fallback: "Hey Clickobeat, open terminal" / "code beat ..."
+    const QRegularExpression tokenRx(QStringLiteral("[A-Za-z']+"));
+    struct Tok { QString text; qsizetype end; };
+    QList<Tok> toks;
+    auto it = tokenRx.globalMatch(trimmed);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        toks.push_back({m.captured(0), m.capturedEnd(0)});
+    }
+    int idx = 0;
+    const auto isGreeting = [](const QString& t) {
+        return t == QStringLiteral("hey") || t == QStringLiteral("hello") ||
+               t == QStringLiteral("ok") || t == QStringLiteral("okay") ||
+               t == QStringLiteral("hi");
+    };
+    if (toks.size() > 1 && isGreeting(toks[0].text.toLower()) &&
+        (tokenLooksLikeWakeWord(toks[1].text.toLower()) ||
+         (toks[1].text.toLower() == QStringLiteral("code") && toks.size() > 2 &&
+          toks[2].text.toLower() == QStringLiteral("beat")))) {
+        idx = 1;
+    }
+    if (idx < toks.size() && tokenLooksLikeWakeWord(toks[idx].text.toLower())) {
+        QString rest = trimmed.mid(toks[idx].end).trimmed();
+        rest.remove(QRegularExpression(QStringLiteral("^[,;:\\s]+")));
+        return rest;
+    }
+    if (idx + 1 < toks.size() && toks[idx].text.toLower() == QStringLiteral("code") &&
+        toks[idx + 1].text.toLower() == QStringLiteral("beat")) {
+        QString rest = trimmed.mid(toks[idx + 1].end).trimmed();
+        rest.remove(QRegularExpression(QStringLiteral("^[,;:\\s]+")));
+        return rest;
+    }
     return trimmed;
 }
 
@@ -2525,6 +2737,7 @@ void MainWindow::setStandbyListening(bool enabled) {
         scheduleNextStandbyCapture(300);
     } else {
         standby_arm_command_window_ = false;
+        stopVoiceServer();
     }
 }
 
@@ -2536,78 +2749,340 @@ void MainWindow::scheduleNextStandbyCapture(int delayMs) {
         if (!standby_listening_enabled_) {
             return;
         }
-        // Never overlap with an explicit manual capture or while Codebeat is talking.
-        if (voiceCaptureInProgress_ || voice_speaking_in_progress_ || standbyProcess_ != nullptr) {
-            scheduleNextStandbyCapture(1500);
+        // The mic is only armed after unlock, unless the user explicitly
+        // opted into always-on at startup via CODEBEAT_VOICE_STANDBY=1.
+        if (!unlocked_session_ && !voice_standby_explicit_) {
             return;
         }
-
-        const QString appDir = QCoreApplication::applicationDirPath();
-        QDir d(appDir);
-        d.cdUp();
-        const QString scriptPath = d.absoluteFilePath("voice_recognize.sh");
-
-        auto* proc = new QProcess(this);
-        auto env = QProcessEnvironment::systemEnvironment();
-        env.insert("CODEBEAT_VOICE_SECONDS", "3");
-        proc->setProcessEnvironment(env);
-        standbyProcess_ = proc;
-
-        QObject::connect(proc, &QProcess::finished, this,
-                          [this, proc](int exitCode, QProcess::ExitStatus exitStatus) {
-                              const bool isCurrent = (proc == standbyProcess_);
-                              if (isCurrent) {
-                                  standbyProcess_ = nullptr;
-                              }
-                              QString heard;
-                              if (exitStatus == QProcess::NormalExit && exitCode == 0) {
-                                  heard = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
-                              }
-                              proc->deleteLater();
-                              if (isCurrent && !heard.isEmpty()) {
-                                  handleStandbyTranscript(heard);
-                              }
-                              if (isCurrent) {
-                                  scheduleNextStandbyCapture(700);
-                              }
-                          });
-        QObject::connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
-            if (proc == standbyProcess_) {
-                standbyProcess_ = nullptr;
-                scheduleNextStandbyCapture(2000);
-            }
-            proc->deleteLater();
-        });
-
-        proc->start(scriptPath, {});
+        if (voiceCaptureInProgress_) {
+            return;
+        }
+        startVoiceServer();
     });
+}
+
+void MainWindow::beginUnlockedSession() {
+    unlocked_session_ = true;
+    if (standbyQueueTimer_ != nullptr) {
+        standbyQueueTimer_->start();
+    }
+    drainStandbyQueue();
+    if (standby_listening_enabled_) {
+        startVoiceServer();
+    }
+}
+
+void MainWindow::endUnlockedSession() {
+    unlocked_session_ = false;
+    standby_arm_command_window_ = false;
+    if (standbyQueueTimer_ != nullptr) {
+        standbyQueueTimer_->stop();
+    }
+    stopVoiceServer();
+}
+
+void MainWindow::startVoiceServer() {
+    if (voiceServerProcess_ != nullptr) {
+        return;
+    }
+    if (!standby_listening_enabled_) {
+        return;
+    }
+    if (!unlocked_session_ && !voice_standby_explicit_) {
+        return;
+    }
+    if (voiceCaptureInProgress_) {
+        return;
+    }
+
+    const QString rootDir = codebeatRootDir();
+    auto* proc = new QProcess(this);
+    proc->setWorkingDirectory(rootDir);
+    const QString overrideCmd = qEnvironmentVariable("CODEBEAT_VOICE_SERVER_CMD").trimmed();
+    if (!overrideCmd.isEmpty()) {
+        proc->setProgram(overrideCmd);
+    } else {
+        proc->setProgram(resolvePythonBin());
+        proc->setArguments({rootDir + "/runtime/voice_server.py"});
+    }
+    voiceServerProcess_ = proc;
+    standbyProcess_ = proc;
+    voiceServerBuffer_.clear();
+    voiceServerPaused_ = false;
+    voiceServerReadyLogged_ = false;
+
+    QObject::connect(proc, &QProcess::readyReadStandardOutput, this, [this]() { onVoiceServerReadyRead(); });
+    // Drain stderr continuously: Whisper progress bars/logs would otherwise
+    // fill the pipe buffer in a long session and block the recognizer.
+    QObject::connect(proc, &QProcess::readyReadStandardError, this, [proc]() {
+        (void)proc->readAllStandardError();
+    });
+    QObject::connect(proc, &QProcess::finished, this,
+                     [this, proc](int exitCode, QProcess::ExitStatus status) {
+                         const bool isCurrent = (voiceServerProcess_ == proc);
+                         const auto err = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                         if (isCurrent) {
+                             voiceServerProcess_ = nullptr;
+                             standbyProcess_ = nullptr;
+                             voiceServerBuffer_.clear();
+                         }
+                         proc->deleteLater();
+                         if (!isCurrent) {
+                             return;
+                         }
+                         qWarning() << "[voice] continuous listener exited code=" << exitCode
+                                    << "status=" << static_cast<int>(status) << err.left(300);
+                         if (standby_listening_enabled_ &&
+                             (unlocked_session_ || voice_standby_explicit_)) {
+                             // Back off instead of crash-looping every 2s
+                             // (e.g. Whisper not installed): 2s -> 30s max,
+                             // reset to 2s whenever the server comes up.
+                             const int delay = voiceServerRestartDelayMs_;
+                             voiceServerRestartDelayMs_ = std::min(30000, voiceServerRestartDelayMs_ * 2);
+                             QTimer::singleShot(delay, this, [this]() { startVoiceServer(); });
+                         }
+                     });
+    QObject::connect(proc, &QProcess::errorOccurred, this,
+                     [this, proc](QProcess::ProcessError error) {
+                         if (error != QProcess::FailedToStart) {
+                             return;
+                         }
+                         const bool isCurrent = (voiceServerProcess_ == proc);
+                         if (isCurrent) {
+                             voiceServerProcess_ = nullptr;
+                             standbyProcess_ = nullptr;
+                         }
+                         proc->deleteLater();
+                         if (!isCurrent) {
+                             return;
+                         }
+                         qWarning() << "[voice] listener failed to start:" << proc->errorString();
+                         if (chatView_ != nullptr) {
+                             chatView_->append(
+                                 "<span style='color:#ffcc66;'>Codebeat:</span> Voice listener failed to start — "
+                                 "check the Python/Whisper setup (try: voice status).");
+                         }
+                         if (standby_listening_enabled_ &&
+                             (unlocked_session_ || voice_standby_explicit_)) {
+                             QTimer::singleShot(5000, this, [this]() { startVoiceServer(); });
+                         }
+                     });
+
+    proc->start();
+    if (!proc->waitForStarted(3000)) {
+        qWarning() << "[voice] listener start timed out / failed:" << proc->errorString()
+                   << "program:" << proc->program() << proc->arguments();
+        return;  // finished/errorOccurred handlers clean up and retry
+    }
+    qInfo() << "[voice] continuous listener started pid=" << proc->processId()
+            << "program:" << proc->program() << proc->arguments();
+}
+
+void MainWindow::stopVoiceServer() {
+    auto* proc = voiceServerProcess_;
+    voiceServerProcess_ = nullptr;
+    standbyProcess_ = nullptr;
+    voiceServerBuffer_.clear();
+    voiceServerPaused_ = false;
+    if (proc == nullptr) {
+        return;
+    }
+    if (proc->state() != QProcess::NotRunning) {
+        proc->closeWriteChannel();
+        proc->terminate();
+        if (!proc->waitForFinished(1500)) {
+            proc->kill();
+            proc->waitForFinished(1500);
+        }
+    }
+    proc->deleteLater();
+}
+
+void MainWindow::pauseVoiceServer(bool paused) {
+    if (voiceServerProcess_ == nullptr || voiceServerProcess_->state() != QProcess::Running) {
+        return;
+    }
+    if (voiceServerPaused_ == paused) {
+        return;
+    }
+    voiceServerPaused_ = paused;
+    voiceServerProcess_->write(paused ? QByteArrayLiteral("{\"command\":\"pause\"}\n")
+                                      : QByteArrayLiteral("{\"command\":\"resume\"}\n"));
+}
+
+void MainWindow::onVoiceServerReadyRead() {
+    if (voiceServerProcess_ == nullptr) {
+        return;
+    }
+    voiceServerBuffer_ += QString::fromUtf8(voiceServerProcess_->readAllStandardOutput());
+    while (voiceServerBuffer_.contains('\n')) {
+        const int nl = voiceServerBuffer_.indexOf('\n');
+        const QString line = voiceServerBuffer_.left(nl).trimmed();
+        voiceServerBuffer_ = voiceServerBuffer_.mid(nl + 1);
+        if (!line.isEmpty()) {
+            handleVoiceServerLine(line);
+        }
+    }
+}
+
+void MainWindow::handleVoiceServerLine(const QString& line) {
+    QJsonParseError parseErr;
+    const auto doc = QJsonDocument::fromJson(line.toUtf8(), &parseErr);
+    if (parseErr.error != QJsonParseError::NoError || !doc.isObject()) {
+        // Plain-text fallback (simple override servers emit raw transcripts).
+        handleStandbyTranscript(line);
+        return;
+    }
+    const auto obj = doc.object();
+    const QString event = obj.value(QStringLiteral("event")).toString();
+    if (event == QStringLiteral("ready")) {
+        voiceServerRestartDelayMs_ = 2000;
+        updateVoiceModeBadge();
+        if (!voiceServerReadyLogged_) {
+            voiceServerReadyLogged_ = true;
+            if (chatView_ != nullptr) {
+                chatView_->append(
+                    "<span style='color:#7fffcf;'>Codebeat:</span> 🎧 Listening — say \"Hey Codebeat\" "
+                    "at any time, sir. Mic stays open; I only transcribe when you speak.");
+            }
+        }
+    } else if (event == QStringLiteral("transcript")) {
+        const QString text = obj.value(QStringLiteral("text")).toString().trimmed();
+        if (!text.isEmpty() && !voiceServerPaused_) {
+            handleStandbyTranscript(text);
+        }
+    } else if (event == QStringLiteral("error")) {
+        const QString msg = obj.value(QStringLiteral("message")).toString().trimmed();
+        qWarning() << "[voice] listener error:" << msg;
+        const qint64 nowSecs = QDateTime::currentSecsSinceEpoch();
+        if (chatView_ != nullptr && !msg.isEmpty() &&
+            (msg != voiceServerLastError_ || nowSecs - voiceServerLastErrorSecs_ > 60)) {
+            voiceServerLastError_ = msg;
+            voiceServerLastErrorSecs_ = nowSecs;
+            chatView_->append(QString("<span style='color:#ffcc66;'>Codebeat:</span> Voice: %1").arg(msg.left(220)));
+        }
+    }
+    // "speech_start" needs no action: the wake/command logic runs on the
+    // completed transcript, exactly like a human noticing a pause.
+}
+
+void MainWindow::playListenBeep(int frequencyHz) {
+    const int rate = 16000;
+    const int frames = rate * 14 / 100;
+    QByteArray pcm;
+    pcm.reserve(frames * 2);
+    for (int i = 0; i < frames; ++i) {
+        const double t = static_cast<double>(i) / rate;
+        const double env = 1.0 - 0.6 * (static_cast<double>(i) / frames);
+        const double sample = std::sin(2.0 * 3.141592653589793 * frequencyHz * t) * 0.32 * env;
+        const qint16 v = static_cast<qint16>(sample * 32767.0);
+        pcm.append(static_cast<char>(v & 0xff));
+        pcm.append(static_cast<char>((v >> 8) & 0xff));
+    }
+    QByteArray wav;
+    const auto append32 = [&wav](quint32 v) {
+        for (int i = 0; i < 4; ++i) wav.append(static_cast<char>((v >> (8 * i)) & 0xff));
+    };
+    const auto append16 = [&wav](quint16 v) {
+        wav.append(static_cast<char>(v & 0xff));
+        wav.append(static_cast<char>((v >> 8) & 0xff));
+    };
+    wav += "RIFF"; append32(36 + static_cast<quint32>(pcm.size())); wav += "WAVE";
+    wav += "fmt "; append32(16); append16(1); append16(1);
+    append32(rate); append32(rate * 2); append16(2); append16(16);
+    wav += "data"; append32(static_cast<quint32>(pcm.size())); wav += pcm;
+
+    const QString path = QDir::tempPath() + "/codebeat_beep.wav";
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(wav);
+        f.close();
+    }
+    if (QProcess::startDetached(QStringLiteral("paplay"), {path})) {
+        return;
+    }
+    if (QProcess::startDetached(QStringLiteral("pw-play"), {path})) {
+        return;
+    }
+    QProcess::startDetached(QStringLiteral("ffplay"),
+                            {QStringLiteral("-nodisp"), QStringLiteral("-autoexit"),
+                             QStringLiteral("-loglevel"), QStringLiteral("error"), path});
+}
+
+void MainWindow::drainStandbyQueue() {
+    if (!unlocked_session_) {
+        return;
+    }
+    const QDir dir(codebeatRootDir() + "/data/processed/standby_queue");
+    if (!dir.exists()) {
+        return;
+    }
+    const bool internalRunning = (voiceServerProcess_ != nullptr);
+    const auto now = QDateTime::currentDateTime();
+    const auto entries = dir.entryInfoList({QStringLiteral("*.txt")}, QDir::Files, QDir::Time);
+    for (const auto& info : entries) {
+        QString text;
+        {
+            QFile f(info.absoluteFilePath());
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                text = QString::fromUtf8(f.readAll()).trimmed();
+            }
+        }
+        QFile::remove(info.absoluteFilePath());
+        if (text.isEmpty()) {
+            continue;
+        }
+        // Commands queued by the background daemon while we were locked are
+        // only honoured when fresh — never replay stale speech on unlock.
+        if (info.lastModified().secsTo(now) > 30) {
+            continue;
+        }
+        // While the built-in listener is streaming, queued files are just
+        // duplicates of what it already heard directly.
+        if (internalRunning) {
+            continue;
+        }
+        handleStandbyTranscript(text);
+    }
 }
 
 void MainWindow::handleStandbyTranscript(const QString& rawText) {
     const auto normalized = normalizeVoiceTranscript(rawText);
-    if (normalized.trimmed().isEmpty()) {
-        return;
-    }
 
     const qint64 now = QDateTime::currentSecsSinceEpoch();
+    // Wake detection MUST run on the raw transcript: normalization strips
+    // a leading wake phrase (and often reduces "Codebeat, status" to just
+    // "status"), so checking the normalized text here silently dropped
+    // every wake+command spoken in one breath.
+    const bool heardWakeWord = isWakePhrase(rawText);
     const bool inCommandWindow = standby_arm_command_window_ && now < wake_command_until_epoch_secs_;
-    const bool heardWakeWord = isWakePhrase(normalized);
 
     if (!heardWakeWord && !inCommandWindow) {
         return;  // ambient speech unrelated to Codebeat — stay quietly in standby
     }
 
     standby_arm_command_window_ = false;
-    const QString command = heardWakeWord ? stripWakePrefix(normalized) : normalized;
+    QString command = normalized;
+    if (heardWakeWord) {
+        const QString stripped = stripWakePrefix(rawText.trimmed());
+        const QString strippedNormalized = normalizeVoiceTranscript(stripped);
+        if (!strippedNormalized.trimmed().isEmpty()) {
+            command = strippedNormalized;
+        }
+        // else: wake word alone (or normalization emptied it) -> arm below
+        if (stripped.trimmed().isEmpty()) {
+            command.clear();
+        }
+    }
 
     if (command.isEmpty()) {
         // Heard the wake word alone ("Codebeat") — open a short window for the follow-up.
         standby_arm_command_window_ = true;
         wake_command_until_epoch_secs_ = now + std::max(2, wake_command_window_secs_);
         if (chatView_ != nullptr) {
-            chatView_->append("<span style='color:#7fffcf;'>Codebeat:</span> Yes? I'm listening...");
+            chatView_->append("<span style='color:#7fffcf;'>Codebeat:</span> Yes, sir? I'm listening...");
         }
-        speakText("Yes?");
+        speakText("Yes, sir?");
         return;
     }
 
@@ -2629,6 +3104,7 @@ void MainWindow::submitVoiceCommand(const QString& command, const QString& rawHe
     if (input_ != nullptr) {
         input_->setPlainText(command);
     }
+    current_send_from_voice_ = true;
     onSend();
 }
 
@@ -3989,6 +4465,21 @@ if (lowered == "charts" || lowered == "list charts") {
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     ensureKnowledgeLoaded();
     loadSafetyPolicy();
+    loadWakeAliases();
+
+    // Continuous voice standby (Jarvis-style): ON by default once unlocked.
+    // CODEBEAT_VOICE_STANDBY=0 disables it entirely; =1 also arms it
+    // immediately at startup (before the splash finishes) — used for
+    // headless/testing launches where there is no interactive unlock.
+    {
+        bool ok = false;
+        const int v = qEnvironmentVariableIntValue("CODEBEAT_VOICE_STANDBY", &ok);
+        voice_standby_explicit_ = ok;
+        standby_listening_enabled_ = ok ? (v != 0) : true;
+    }
+    standbyQueueTimer_ = new QTimer(this);
+    standbyQueueTimer_->setInterval(700);
+    QObject::connect(standbyQueueTimer_, &QTimer::timeout, this, [this]() { drainStandbyQueue(); });
     bool ollamaEnabledOk = false;
     const auto ollamaEnabledRaw = qEnvironmentVariableIntValue("CODEBEAT_OLLAMA_ENABLED", &ollamaEnabledOk);
     ollama_enabled_ = ollamaEnabledOk && (ollamaEnabledRaw != 0);
@@ -4077,6 +4568,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     loadReminders();
     buildDashboardUi();
     loadChat();
+    if (voice_standby_explicit_ && standby_listening_enabled_) {
+        setStandbyListening(true);
+    }
     requestVoiceRoleBadgeRefresh();
 }
 
@@ -5298,6 +5792,7 @@ void MainWindow::onSend() {
         text.trimmed().compare("relock", Qt::CaseInsensitive) == 0) {
         chatView_->append("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> Locking and returning to access screen...");
         input_->clear();
+        current_send_from_voice_ = false;
         emit lockRequested();
         return;
     }
@@ -5314,6 +5809,7 @@ void MainWindow::onSend() {
                 .arg("🧠 Analysis mode: Send code or text for intelligent analysis."));
         memory_.push("assistant: " + QString("🧠 Analysis mode: Send code or text for intelligent analysis.").toStdString());
         last_user_message_ = text;
+        current_send_from_voice_ = false;
         speakText("Analysis mode: Send code or text for intelligent analysis.");
         input_->clear();
         input_->setFocus();
@@ -5322,6 +5818,7 @@ void MainWindow::onSend() {
 
     const auto lowerText = text.trimmed().toLower();
 if (lowerText == "clear" || lowerText == "clear chat" || lowerText == "clear screen") {
+        current_send_from_voice_ = false;
         chatView_->clear();
         input_->clear();
         focusChatInput();
@@ -5388,7 +5885,17 @@ void MainWindow::onOllamaReplyReady() {
 
     memory_.push("assistant: " + response.toStdString());
     last_user_message_ = text;
-    speakText(response);
+    if (current_send_from_voice_) {
+        // Spoken replies to voice commands get a Jarvis-style acknowledgement.
+        // The chat text itself is unchanged.
+        current_send_from_voice_ = false;
+        static const char* acks[] = {"Certainly, sir. ", "At once, sir. ",
+                                     "Very good, sir. ", "Of course, sir. "};
+        const QString ack = QString::fromLatin1(acks[voiceReplyAckIndex_++ % 4]);
+        speakText(ack + response);
+    } else {
+        speakText(response);
+    }
     checkReminders();
     focusChatInput();
     saveChat();

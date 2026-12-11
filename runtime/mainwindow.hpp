@@ -57,6 +57,12 @@ class MainWindow final : public QMainWindow {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
 
+    // Voice standby is only armed while unlocked (after the splash screen
+    // authenticates). gui_main calls these on unlock / re-lock so the
+    // microphone is never live behind the passcode/facescreen.
+    void beginUnlockedSession();
+    void endUnlockedSession();
+
     // Read-only snapshots of existing backend state, for the dashboard UI
     // panels to render real data instead of static mockup placeholders.
     // None of these mutate state beyond the same lazy-load-once caching the
@@ -106,6 +112,15 @@ private:
     void handleStandbyTranscript(const QString& rawText);
     void scheduleNextStandbyCapture(int delayMs = 250);
     void setStandbyListening(bool enabled);
+    QString codebeatRootDir() const;
+    void loadWakeAliases();
+    void startVoiceServer();
+    void stopVoiceServer();
+    void pauseVoiceServer(bool paused);
+    void onVoiceServerReadyRead();
+    void handleVoiceServerLine(const QString& line);
+    void playListenBeep(int frequencyHz = 880);
+    void drainStandbyQueue();
     void submitVoiceCommand(const QString& command, const QString& rawHeard, bool announceHeard);
     void ensureKnowledgeLoaded();
     void ensurePluginCommandsLoaded();
@@ -266,6 +281,17 @@ private:
     int critical_auth_ttl_secs_{120};
     qint64 critical_auth_until_epoch_secs_{0};
     bool standby_listening_enabled_{false};
+    bool unlocked_session_{false};
+    bool voice_standby_explicit_{false};
+    QProcess* voiceServerProcess_{nullptr};
+    QString voiceServerBuffer_{};
+    bool voiceServerPaused_{false};
+    bool voiceServerReadyLogged_{false};
+    int voiceServerRestartDelayMs_{2000};
+    QString voiceServerLastError_{};
+    qint64 voiceServerLastErrorSecs_{0};
+    QTimer* standbyQueueTimer_{nullptr};
+    int voiceReplyAckIndex_{0};
     bool standby_arm_command_window_{false};
     int wake_command_window_secs_{8};
     qint64 wake_command_until_epoch_secs_{0};
@@ -285,7 +311,7 @@ private:
     bool voice_identity_refresh_pending_{false};
     bool voice_output_enabled_{true};
     QString tts_engine_{"auto"};
-    QString tts_voice_{"en-us"};
+    QString tts_voice_{"en-gb"};
     QString tts_piper_model_path_{};
     int tts_rate_{170};
     int tts_pitch_{50};

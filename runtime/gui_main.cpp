@@ -14,9 +14,11 @@ int main(int argc, char* argv[]) {
     QObject::connect(&splash, &SplashScreen::finished, [&]() {
         splash.close();
         window.show();
+        window.beginUnlockedSession();
     });
 
     QObject::connect(&window, &MainWindow::lockRequested, [&]() {
+        window.endUnlockedSession();
         window.hide();
         splash.prepareForAuth();
         splash.show();

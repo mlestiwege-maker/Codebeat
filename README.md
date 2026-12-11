@@ -119,6 +119,8 @@ Set variables in `.env` at the project root:
 | `CODEBEAT_WAKE_ALIASES` | `codebeat,hey codebeat,...` | Comma-separated wake aliases |
 | `CODEBEAT_WAKE_WINDOW_SECONDS` | `8` | Seconds after wake to accept a command |
 | `CODEBEAT_VOICE_SECONDS` | `5` | Voice capture duration |
+| `CODEBEAT_VOICE_STANDBY` | *(unset = on after unlock)* | Continuous wake-word listening: unset/`1` = armed after unlock, `0` = off, `1` also arms immediately at startup |
+| `CODEBEAT_VOICE_AUTO_SOURCE` | `0` | Fallback script only: probe all audio sources before recording when `1` |
 | `CODEBEAT_PULSE_SOURCE` | `default` | Pulse/PipeWire input source |
 | `CODEBEAT_WHISPER_MODEL` | `tiny.en` | Whisper model |
 | `CODEBEAT_VOICE_DEBUG` | `0` | Set to `1` for voice diagnostics |

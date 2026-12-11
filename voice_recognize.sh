@@ -2,6 +2,9 @@
 set -euo pipefail
 
 # Captures a short microphone sample and transcribes it.
+# NOTE: the primary voice path is runtime/voice_server.py (continuous
+# streaming + VAD, model loaded once). This script remains as a simple
+# fixed-window fallback, used by the voice-enrollment flows.
 # Backend priority:
 # 1) recorder: arecord -> pw-record -> parec -> ffmpeg
 # 2) ASR: whisper CLI -> python whisper module (ffmpeg-free path)
@@ -45,7 +48,10 @@ PYTHON_BIN="$(pick_python || true)"
 RECORD_SECS="${CODEBEAT_VOICE_SECONDS:-5}"
 PULSE_SOURCE="${CODEBEAT_PULSE_SOURCE:-default}"
 WHISPER_MODEL="${CODEBEAT_WHISPER_MODEL:-tiny.en}"
-VOICE_AUTO_SOURCE="${CODEBEAT_VOICE_AUTO_SOURCE:-1}"
+# Auto-probing every source before recording wastes ~15s+ and, worse, tends
+# to pick a loud *.monitor (speaker loopback) over the actual microphone.
+# Default to the configured/default source; opt in with =1 explicitly.
+VOICE_AUTO_SOURCE="${CODEBEAT_VOICE_AUTO_SOURCE:-0}"
 VOICE_MIN_RMS="${CODEBEAT_VOICE_MIN_RMS:-0.0025}"
 VOICE_DEBUG="${CODEBEAT_VOICE_DEBUG:-0}"
 VOICE_SAVE_LAST="${CODEBEAT_VOICE_SAVE_LAST:-1}"
@@ -120,7 +126,7 @@ pick_best_pulse_source() {
 
   local candidates
   candidates="default
-$(pactl list short sources 2>/dev/null | awk '{print $2}' | grep -v '\\.monitor$' | head -n 8)"
+$(pactl list short sources 2>/dev/null | awk '{print $2}' | grep -v '\.monitor$' | head -n 8)"
 
   while IFS= read -r src; do
     [[ -n "${src:-}" ]] || continue
@@ -150,18 +156,10 @@ record_with_parec() {
   local bytes
   bytes=$((secs * 16000 * 2))
 
-  if timeout "$((secs + 2))" parec --device "$source" --format=s16le --rate=16000 --channels=1 --latency-msec=50 > "$TMP_RAW" 2>/dev/null; then
-    if [[ -s "$TMP_RAW" ]] && raw_to_wav "$TMP_RAW" "$TMP_WAV" && [[ -s "$TMP_WAV" ]]; then
-      return 0
-    fi
-  fi
-
-  if timeout "$((secs + 2))" parec --format=s16le --rate=16000 --channels=1 --latency-msec=50 > "$TMP_RAW" 2>/dev/null; then
-    if [[ -s "$TMP_RAW" ]] && raw_to_wav "$TMP_RAW" "$TMP_WAV" && [[ -s "$TMP_WAV" ]]; then
-      return 0
-    fi
-  fi
-
+  # The byte-bounded form must run FIRST: bare `parec` streams forever, so
+  # a `timeout ... parec` attempt always exits 124 after secs+2 seconds
+  # even though it captured fine — wasting secs+2s per attempt before the
+  # bounded form was ever tried. `head -c` ends the pipeline on its own.
   if timeout "$((secs + 2))" sh -c "parec --device '$source' --format=s16le --rate=16000 --channels=1 --latency-msec=50 | head -c $bytes" > "$TMP_RAW" 2>/dev/null; then
     if [[ -s "$TMP_RAW" ]] && raw_to_wav "$TMP_RAW" "$TMP_WAV" && [[ -s "$TMP_WAV" ]]; then
       return 0
@@ -195,9 +193,15 @@ record_audio() {
   # this script's stdout — and that stdout is exactly what the C++ side
   # reads back as the recognized speech, so it has to stay clean.
   if command -v pw-record >/dev/null 2>&1; then
+    if [[ "$source" == "default" ]]; then
+      # No explicit target: uses the default SOURCE (microphone). Passing
+      # --target default is rejected/ignored on some PipeWire versions.
+      timeout "$((RECORD_SECS + 2))" pw-record --rate 16000 --channels 1 --format s16 "$TMP_WAV" \
+        >/dev/null && return 0
+    fi
     timeout "$((RECORD_SECS + 2))" pw-record --rate 16000 --channels 1 --format s16 --target "$source" "$TMP_WAV" \
       >/dev/null && return 0
-    # Retry without explicit target if default alias is unsupported on some systems.
+    # Retry without explicit target if the alias is unsupported on some systems.
     timeout "$((RECORD_SECS + 2))" pw-record --rate 16000 --channels 1 --format s16 "$TMP_WAV" \
       >/dev/null && return 0
   fi
