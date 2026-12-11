@@ -1,3 +1,13 @@
+# Secrets / local configuration (keep .env.example as the tracked template)
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
 # Build artifacts
 build/
 build_gui/
@@ -10,13 +20,11 @@ Makefile
 codebeat_gui
 codebeat_train
 codebeat_repl
+codebeat_standby_listener
 
-# Generated model checkpoints
-data/processed/*.bin
-data/processed/*.wav
-data/processed/*.npz
-
-# Generated runtime logs and snapshots
+# Generated runtime/personal data (regenerated locally at runtime)
+data/processed/*
+!data/processed/.gitkeep
 data/logs/
 
 # IDE / editor
