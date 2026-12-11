@@ -46,6 +46,10 @@ public:
     bool renameConversation(const QString& id, const QString& title);
     bool removeConversation(const QString& id);
 
+    // Adopts conversations present in `other` but missing here (used when
+    // another process/instance saved newer history since our load).
+    void mergeFrom(const ChatStore& other);
+
     QString activeId() const { return activeId_; }
     void setActiveId(const QString& id) { activeId_ = id; }
 

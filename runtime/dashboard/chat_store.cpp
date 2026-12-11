@@ -138,6 +138,14 @@ bool ChatStore::renameConversation(const QString& id, const QString& title) {
     return false;
 }
 
+void ChatStore::mergeFrom(const ChatStore& other) {
+    for (const auto& c : other.items_) {
+        if (find(c.id) == nullptr) {
+            items_.push_back(c);
+        }
+    }
+}
+
 bool ChatStore::removeConversation(const QString& id) {
     for (int i = 0; i < items_.size(); ++i) {
         if (items_.at(i).id == id) {

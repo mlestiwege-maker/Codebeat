@@ -3001,8 +3001,10 @@ void MainWindow::scheduleNextStandbyCapture(int delayMs) {
 }
 
 MainWindow::~MainWindow() {
-    // Stop the streaming recognizer cleanly instead of letting Qt destroy
-    // its QProcess while the Python child is still running.
+    // Flush the active conversation and stop the streaming recognizer
+    // cleanly instead of letting Qt destroy its QProcess while the
+    // Python child is still running.
+    saveChat();
     stopVoiceServer();
 }
 
@@ -6962,6 +6964,18 @@ void MainWindow::saveChat() {
         activeConversationId_ = chatStore_.createConversation(QStringLiteral("New Chat"));
         chatStore_.setActiveId(activeConversationId_);
     }
+    // Adopt conversations saved by any other (legacy) instance since our
+    // load instead of clobbering the whole file with our older snapshot.
+    {
+        const QFileInfo fi(chatStore_.path());
+        const qint64 diskMtime = fi.lastModified().toMSecsSinceEpoch();
+        if (diskMtime > chatStoreMtimeMs_ && diskMtime > 0) {
+            codebeat::dashboard::ChatStore other;
+            if (other.load(chatStore_.path())) {
+                chatStore_.mergeFrom(other);
+            }
+        }
+    }
     const QString html = chatView_->toHtml();
     QString suggested;
     const auto* cur = chatStore_.find(activeConversationId_);
@@ -6970,6 +6984,7 @@ void MainWindow::saveChat() {
     }
     chatStore_.upsertHtml(activeConversationId_, html, suggested);
     chatStore_.save();
+    chatStoreMtimeMs_ = QFileInfo(chatStore_.path()).lastModified().toMSecsSinceEpoch();
 
     // Legacy mirror: keep chat_history.html in sync for anything that
     // still reads the old single-blob format.
@@ -7011,6 +7026,9 @@ void MainWindow::ensureChatStoreLoaded() {
     if (!chatStore_.activeId().isEmpty()) {
         activeConversationId_ = chatStore_.activeId();
     }
+    chatStoreMtimeMs_ = QFileInfo(path).lastModified().toMSecsSinceEpoch();
+    qInfo() << "[chat] store:" << path << "conversations:" << chatStore_.count()
+            << "active:" << activeConversationId_;
 }
 
 void MainWindow::refreshConversationsPanel() {

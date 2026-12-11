@@ -374,6 +374,7 @@ private:
     codebeat::dashboard::ChatStore chatStore_;
     QString activeConversationId_{};
     bool chatStoreInitialized_{false};
+    qint64 chatStoreMtimeMs_{0};
     ConversationsPanel* conversationsPanel_{nullptr};
     QWidget* briefingCard_{nullptr};
     QLabel* briefingText_{nullptr};
