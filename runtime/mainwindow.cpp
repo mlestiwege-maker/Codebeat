@@ -195,6 +195,12 @@ QString MainWindow::ollamaChatWithTools(const QString& prompt) {
         }
     }, Qt::QueuedConnection);
 
+    {
+        const auto* activeConv = chatStore_.find(activeConversationId_);
+        model_router_.setOllamaModel(activeConv != nullptr && !activeConv->model.isEmpty()
+                                          ? activeConv->model
+                                          : ollama_model_);
+    }
     const QString effectivePrompt = concise_mode_
         ? prompt + QStringLiteral("\n\nPlease answer very concisely: at most 2-3 short sentences, no lists or examples.")
         : prompt;
@@ -1953,6 +1959,19 @@ QString MainWindow::inferIntentCommand(const QString& text) const {
         return {};
     }
 
+    // Paths must survive punctuation stripping below ("README.md" would
+    // become "readme md" and miss the project-file handler entirely).
+    if (normalized.startsWith(QStringLiteral("open project file ")) ||
+        normalized.startsWith(QStringLiteral("open file "))) {
+        return text.trimmed();
+    }
+    if (normalized.startsWith(QStringLiteral("open "))) {
+        const QString remainder = normalized.mid(5);
+        if (remainder.contains(QLatin1Char('/')) || remainder.contains(QLatin1Char('.'))) {
+            return text.trimmed();
+        }
+    }
+
     normalized.replace(QRegularExpression(R"([\p{P}\s]+)"), " ");
     normalized.replace(QRegularExpression(R"(\s+)"), " ");
     normalized = normalized.trimmed();
@@ -3577,6 +3596,12 @@ void MainWindow::setHeroVisible(bool visible) {
     if (conversationsPanel_ != nullptr) {
         conversationsPanel_->setVisible(!visible);
     }
+    if (chatModelCombo_ != nullptr) {
+        chatModelCombo_->setVisible(!visible);
+    }
+    if (chatModelLabel_ != nullptr) {
+        chatModelLabel_->setVisible(!visible);
+    }
     if (briefingCard_ != nullptr) {
         briefingCard_->setVisible(visible && !briefingDismissed_);
     }
@@ -3834,8 +3859,13 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
     const QString baseUrl = ollama_base_url_.trimmed().isEmpty() ? QString("http://localhost:11434") : ollama_base_url_.trimmed();
     const QString endpoint = baseUrl.endsWith('/') ? baseUrl + "api/chat" : baseUrl + "/api/chat";
 
+    QString effectiveModel = ollama_model_.trimmed().isEmpty() ? QStringLiteral("llama3.2") : ollama_model_.trimmed();
+    if (const auto* conv = chatStore_.find(activeConversationId_);
+        conv != nullptr && !conv->model.isEmpty()) {
+        effectiveModel = conv->model;
+    }
     QJsonObject payload;
-    payload.insert("model", ollama_model_.trimmed().isEmpty() ? QString("llama3.2") : ollama_model_.trimmed());
+    payload.insert("model", effectiveModel);
     payload.insert("stream", false);
 
     QJsonArray messages;
@@ -3916,9 +3946,7 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
 QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
     handled = false;
     const auto lowered = text.trimmed().toLower();
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir rootDir(appDir);
-    rootDir.cdUp();
+    const QDir rootDir(codebeatRootDir());
 
     const auto isLikelyDirectTarget = [](const QString& target) {
         const auto t = target.trimmed().toLower();
@@ -3975,7 +4003,8 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
         return ok ? "Attempting to close browser." : "Could not start close-browser command.";
     }
 
-    if (lowered.startsWith("open ") && lowered.size() > 5) {
+    if (lowered.startsWith("open ") && lowered.size() > 5 &&
+        !lowered.startsWith("open project file ")) {
         const auto maybeUrl = lowered.mid(5).trimmed();
         if (maybeUrl.startsWith("http://") || maybeUrl.startsWith("https://") || maybeUrl.startsWith("www.")) {
             handled = true;
@@ -4412,8 +4441,17 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
             return "Project file not found: " + relPath;
         }
 
-        const bool ok = QProcess::startDetached("xdg-open", {absPath});
-        return ok ? ("Opening project file: " + relPath) : "Could not open project file.";
+        QMetaObject::invokeMethod(
+            this,
+            [this, absPath]() {
+                if (editorPanel_ != nullptr) {
+                    editorPanel_->openFile(absPath);
+                }
+                workspaceTabBar_->setCurrentIndex(editorTabIndex_);
+                workspaceStack_->setCurrentIndex(editorTabIndex_);
+            },
+            Qt::QueuedConnection);
+        return QStringLiteral("Opening in editor: ") + relPath;
     }
 
     if (lowered.startsWith("create feature branch ") && lowered.size() > 22) {
@@ -6164,6 +6202,10 @@ void MainWindow::buildDashboardUi() {
                          [this](const QString& id) { renameConversationById(id); });
         QObject::connect(conversationsPanel_, &ConversationsPanel::exportRequested, this,
                          [this](const QString& id) { exportConversationById(id); });
+        QObject::connect(conversationsPanel_, &ConversationsPanel::pinRequested, this,
+                         [this](const QString& id) { pinConversationById(id); });
+        QObject::connect(conversationsPanel_, &ConversationsPanel::folderRequested, this,
+                         [this](const QString& id) { folderConversationById(id); });
         auto* chatMainCol = new QWidget(chatPage);
         chatMainCol->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
         auto* chatMainLayout = new QVBoxLayout(chatMainCol);
@@ -6172,6 +6214,41 @@ void MainWindow::buildDashboardUi() {
         chatSplitLayout->addWidget(chatMainCol, 1);
         chatSplitLayout_ = chatSplitLayout;
         chatLayout->addLayout(chatSplitLayout, 1);
+
+        auto* chatModelRow = new QHBoxLayout();
+        chatModelRow->setSpacing(8);
+        chatModelLabel_ = new QLabel(QStringLiteral("Model:"), chatPage);
+        chatModelLabel_->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none; background: transparent;")
+                .arg(kTextMuted));
+        chatModelRow->addWidget(chatModelLabel_);
+        chatModelCombo_ = new QComboBox(chatPage);
+        chatModelCombo_->addItem(QStringLiteral("Auto"));
+        chatModelCombo_->setMaximumWidth(260);
+        chatModelCombo_->setCursor(Qt::PointingHandCursor);
+        chatModelCombo_->setStyleSheet(
+            QString("QComboBox {"
+                    "  background-color: rgba(13,20,32,220); color: %1; border: 1px solid rgba(255,255,255,36);"
+                    "  border-radius: 9px; padding: 4px 10px; font-family: 'Segoe UI'; font-size: 11px;"
+                    "}"
+                    "QComboBox::drop-down { border: none; width: 22px; }"
+                    "QComboBox QAbstractItemView { background-color: #0d1420; color: %1; selection-background-color: #123a52; }")
+                .arg(kTextPrimary));
+        chatModelCombo_->setToolTip(QStringLiteral("Model for this conversation (Auto = global default)"));
+        QObject::connect(chatModelCombo_, &QComboBox::currentTextChanged, this,
+                         [this](const QString& text) {
+                             if (activeConversationId_.isEmpty()) {
+                                 return;
+                             }
+                             ensureChatStoreLoaded();
+                             chatStore_.setModel(activeConversationId_,
+                                                 text == QStringLiteral("Auto") ? QString{} : text);
+                             chatStore_.save();
+                             pushNotification(QStringLiteral("Chat model: ") + text);
+                         });
+        chatModelRow->addWidget(chatModelCombo_);
+        chatModelRow->addStretch();
+        chatMainLayout->addLayout(chatModelRow);
 
         auto* searchRow = new QHBoxLayout();
         searchRow->setSpacing(8);
@@ -7931,6 +8008,7 @@ void MainWindow::switchToConversation(const QString& id) {
         navSidebar_->setActiveItem(QStringLiteral("chat"));
     }
     workspaceTabBar_->setCurrentIndex(0);
+    syncChatModelCombo();
     refreshConversationsPanel();
     if (input_ != nullptr) {
         input_->setFocus();
@@ -7957,6 +8035,64 @@ void MainWindow::deleteConversationById(const QString& id) {
     }
     chatStore_.save();
     refreshConversationsPanel();
+}
+
+void MainWindow::pinConversationById(const QString& id) {
+    ensureChatStoreLoaded();
+    const auto* conv = chatStore_.find(id);
+    if (conv == nullptr) {
+        return;
+    }
+    chatStore_.setPinned(id, !conv->pinned);
+    chatStore_.save();
+    refreshConversationsPanel();
+}
+
+void MainWindow::folderConversationById(const QString& id) {
+    ensureChatStoreLoaded();
+    const auto* conv = chatStore_.find(id);
+    if (conv == nullptr) {
+        return;
+    }
+    bool ok = false;
+    const QString folder = QInputDialog::getText(
+        this, QStringLiteral("Chat folder"), QStringLiteral("Folder (empty = unfiled):"), QLineEdit::Normal,
+        conv->folder, &ok);
+    if (!ok) {
+        return;
+    }
+    chatStore_.setFolder(id, folder.trimmed());
+    chatStore_.save();
+    refreshConversationsPanel();
+}
+
+void MainWindow::populateChatModels(const QStringList& models) {
+    if (chatModelCombo_ == nullptr) {
+        return;
+    }
+    chatModelCombo_->blockSignals(true);
+    chatModelCombo_->clear();
+    chatModelCombo_->addItem(QStringLiteral("Auto"));
+    chatModelCombo_->addItems(models);
+    chatModelCombo_->blockSignals(false);
+    syncChatModelCombo();
+}
+
+void MainWindow::syncChatModelCombo() {
+    if (chatModelCombo_ == nullptr) {
+        return;
+    }
+    QString target = QStringLiteral("Auto");
+    if (const auto* conv = chatStore_.find(activeConversationId_);
+        conv != nullptr && !conv->model.isEmpty()) {
+        target = conv->model;
+    }
+    chatModelCombo_->blockSignals(true);
+    if (chatModelCombo_->findText(target) < 0) {
+        chatModelCombo_->insertItem(1, target);
+    }
+    chatModelCombo_->setCurrentText(target);
+    chatModelCombo_->blockSignals(false);
 }
 
 void MainWindow::exportConversationById(const QString& id) {
@@ -8026,6 +8162,23 @@ void MainWindow::loadChat() {
         conv != nullptr && !conv->html.isEmpty()) {
         chatView_->setHtml(conv->html);
     }
+    if (!chatModelsLoaded_) {
+        chatModelsLoaded_ = true;
+        auto* proc = new QProcess(this);
+        QObject::connect(proc, &QProcess::finished, this, [this, proc](int, QProcess::ExitStatus) {
+            QStringList models;
+            for (const auto& line : QString::fromUtf8(proc->readAllStandardOutput()).split('\n', Qt::SkipEmptyParts)) {
+                const QString name = line.section(QLatin1Char(' '), 0, 0).trimmed();
+                if (!name.isEmpty() && name != QStringLiteral("NAME")) {
+                    models.append(name);
+                }
+            }
+            populateChatModels(models);
+            proc->deleteLater();
+        });
+        proc->start(QStringLiteral("ollama"), {QStringLiteral("list")});
+    }
+    syncChatModelCombo();
     refreshConversationsPanel();
 }
 

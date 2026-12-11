@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QList>
 #include <QString>
 #include <QWidget>
 
@@ -23,6 +24,8 @@ public slots:
 
 private:
     void setDirty(bool dirty);
+    void refreshGitInfo();
+    void runGitCommand(const QStringList& args, const QString& label);
 
     QString currentPath_;
     QLabel* pathLabel_{nullptr};
@@ -30,4 +33,9 @@ private:
     QPushButton* saveBtn_{nullptr};
     QPlainTextEdit* editor_{nullptr};
     bool dirty_{false};
+
+    QString gitRoot_;
+    QLabel* gitBranchLabel_{nullptr};
+    QPlainTextEdit* gitOutput_{nullptr};
+    QList<QPushButton*> gitButtons_;
 };

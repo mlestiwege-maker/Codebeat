@@ -8,6 +8,7 @@
 #include <QLayoutItem>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QComboBox>
 #include <QScrollArea>
 #include <QTextDocument>
 #include <QToolButton>
@@ -54,7 +55,7 @@ QString timeLabelFor(const QDateTime& updatedLocal, const QDate& today) {
 }  // namespace
 
 ConversationsPanel::ConversationsPanel(QWidget* parent) : QWidget(parent) {
-    setFixedWidth(252);
+    setFixedWidth(272);
     setAttribute(Qt::WA_StyledBackground, true);
     setStyleSheet(
         QStringLiteral("QWidget { background-color: rgba(7, 12, 22, 205); }"));
@@ -90,6 +91,20 @@ ConversationsPanel::ConversationsPanel(QWidget* parent) : QWidget(parent) {
             .arg(kTextPrimary, kAccentCyan, kTextMuted));
     QObject::connect(searchInput_, &QLineEdit::textChanged, this, [this](const QString&) { rebuild(); });
     layout->addWidget(searchInput_);
+
+    folderCombo_ = new QComboBox(this);
+    folderCombo_->addItems({QStringLiteral("All chats"), QStringLiteral("Pinned"), QStringLiteral("Unfiled")});
+    folderCombo_->setStyleSheet(
+        QString("QComboBox {"
+                "  background-color: rgba(13,20,32,220); color: %1; border: 1px solid rgba(255,255,255,36);"
+                "  border-radius: 9px; padding: 4px 10px; font-family: 'Segoe UI'; font-size: 11px;"
+                "}"
+                "QComboBox::drop-down { border: none; width: 22px; }"
+                "QComboBox QAbstractItemView { background-color: #0d1420; color: %1; selection-background-color: #123a52; }")
+            .arg(kTextPrimary));
+    QObject::connect(folderCombo_, &QComboBox::currentTextChanged, this,
+                     [this](const QString&) { rebuild(); });
+    layout->addWidget(folderCombo_);
 
     auto* scroll = new QScrollArea(this);
     scroll->setWidgetResizable(true);
@@ -133,16 +148,56 @@ void ConversationsPanel::rebuild() {
     const QString filter = searchInput_ != nullptr ? searchInput_->text().trimmed().toLower() : QString{};
     const QDate today = QDate::currentDate();
 
+    // Refresh folder filter items from the data (preserving selection).
+    if (folderCombo_ != nullptr) {
+        QStringList folders{QStringLiteral("All chats"), QStringLiteral("Pinned"), QStringLiteral("Unfiled")};
+        for (const auto& conv : items_) {
+            if (!conv.folder.isEmpty() && !folders.contains(conv.folder)) {
+                folders.append(conv.folder);
+            }
+        }
+        const QString currentSel = folderCombo_->currentText();
+        QStringList existing;
+        for (int i = 0; i < folderCombo_->count(); ++i) {
+            existing.append(folderCombo_->itemText(i));
+        }
+        if (existing != folders) {
+            folderCombo_->blockSignals(true);
+            folderCombo_->clear();
+            folderCombo_->addItems(folders);
+            folderCombo_->setCurrentText(folders.contains(currentSel) ? currentSel : QStringLiteral("All chats"));
+            folderCombo_->blockSignals(false);
+        }
+    }
+    const QString folderSel = folderCombo_ != nullptr ? folderCombo_->currentText() : QStringLiteral("All chats");
+    auto passesFolder = [&folderSel](const codebeat::dashboard::Conversation& c) {
+        if (folderSel == QStringLiteral("All chats")) {
+            return true;
+        }
+        if (folderSel == QStringLiteral("Pinned")) {
+            return c.pinned;
+        }
+        if (folderSel == QStringLiteral("Unfiled")) {
+            return c.folder.isEmpty();
+        }
+        return c.folder == folderSel;
+    };
+
     QString currentGroup;
     int shown = 0;
     for (const auto& conv : items_) {
+        if (!passesFolder(conv)) {
+            continue;
+        }
         if (!filter.isEmpty() && !conv.title.toLower().contains(filter) &&
             !plainCache_.value(conv.id).contains(filter)) {
             continue;
         }
         ++shown;
         const QDateTime updated = QDateTime::fromString(conv.updatedAt, Qt::ISODate).toLocalTime();
-        const QString group = updated.isValid() ? groupNameFor(updated, today) : QStringLiteral("Older");
+        const QString group = (folderSel == QStringLiteral("All chats") && conv.pinned)
+            ? QStringLiteral("Pinned")
+            : (updated.isValid() ? groupNameFor(updated, today) : QStringLiteral("Older"));
         if (group != currentGroup) {
             currentGroup = group;
             auto* groupLabel = new QLabel(group, this);
@@ -188,6 +243,35 @@ void ConversationsPanel::rebuild() {
         timeLabel->setStyleSheet(
             QString("color: %1; font-size: 9px; border: none; background: transparent;").arg(kTextMuted));
         rowLayout->addWidget(timeLabel);
+
+        auto* pinBtn = new QToolButton(row);
+        pinBtn->setText(QStringLiteral("📌"));
+        pinBtn->setFixedSize(22, 22);
+        pinBtn->setCursor(Qt::PointingHandCursor);
+        pinBtn->setToolTip(conv.pinned ? QStringLiteral("Unpin chat") : QStringLiteral("Pin chat"));
+        pinBtn->setStyleSheet(
+            QString("QToolButton { background: transparent; color: %1; border: none; font-size: 11px; }"
+                    "QToolButton:hover { color: #38bdf8; }")
+                .arg(conv.pinned ? QStringLiteral("#38bdf8") : kTextMuted));
+        QObject::connect(pinBtn, &QToolButton::clicked, this, [this, id = conv.id]() {
+            emit pinRequested(id);
+        });
+        rowLayout->addWidget(pinBtn);
+
+        auto* folderBtn = new QToolButton(row);
+        folderBtn->setText(QStringLiteral("📁"));
+        folderBtn->setFixedSize(22, 22);
+        folderBtn->setCursor(Qt::PointingHandCursor);
+        folderBtn->setToolTip(conv.folder.isEmpty() ? QStringLiteral("Move to folder…")
+                                                    : QStringLiteral("Folder: ") + conv.folder);
+        folderBtn->setStyleSheet(
+            QString("QToolButton { background: transparent; color: %1; border: none; font-size: 11px; }"
+                    "QToolButton:hover { color: #38bdf8; }")
+                .arg(conv.folder.isEmpty() ? kTextMuted : QStringLiteral("#38bdf8")));
+        QObject::connect(folderBtn, &QToolButton::clicked, this, [this, id = conv.id]() {
+            emit folderRequested(id);
+        });
+        rowLayout->addWidget(folderBtn);
 
         auto* exportBtn = new QToolButton(row);
         exportBtn->setText(QStringLiteral("⬇"));

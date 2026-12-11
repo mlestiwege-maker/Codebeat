@@ -11,6 +11,7 @@
 #include <QVector>
 #include <QSet>
 #include <QTimer>
+#include <QComboBox>
 
 #include "runtime/dashboard/chat_store.hpp"
 #include "runtime/dashboard/workflow_builder.hpp"
@@ -198,6 +199,10 @@ private:
     void deleteConversationById(const QString& id);
     void renameConversationById(const QString& id);
     void exportConversationById(const QString& id);
+    void pinConversationById(const QString& id);
+    void folderConversationById(const QString& id);
+    void populateChatModels(const QStringList& models);
+    void syncChatModelCombo();
     void showChatMessageMenu(const QPoint& pos);
     void refreshTasksPanel();
     QString morningBriefingText();
@@ -396,6 +401,9 @@ private:
     bool chatStoreInitialized_{false};
     qint64 chatStoreMtimeMs_{0};
     ConversationsPanel* conversationsPanel_{nullptr};
+    QComboBox* chatModelCombo_{nullptr};
+    QLabel* chatModelLabel_{nullptr};
+    bool chatModelsLoaded_{false};
     TasksPanel* tasksPanel_{nullptr};
     WorkflowsPanel* workflowsPanel_{nullptr};
     WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};

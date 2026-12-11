@@ -8,6 +8,7 @@
 #include "runtime/dashboard/chat_store.hpp"
 
 QT_BEGIN_NAMESPACE
+class QComboBox;
 class QLineEdit;
 class QVBoxLayout;
 QT_END_NAMESPACE
@@ -29,6 +30,8 @@ signals:
     void conversationSelected(const QString& id);
     void conversationDeleted(const QString& id);
     void exportRequested(const QString& id);
+    void pinRequested(const QString& id);
+    void folderRequested(const QString& id);
     void renameRequested(const QString& id);
     void newChatRequested();
 
@@ -43,5 +46,6 @@ private:
     QMap<QString, QString> plainCache_;
     QMap<QString, QString> plainCacheAt_;
     QLineEdit* searchInput_{nullptr};
+    QComboBox* folderCombo_{nullptr};
     QVBoxLayout* listLayout_{nullptr};
 };

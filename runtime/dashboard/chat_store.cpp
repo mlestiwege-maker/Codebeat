@@ -45,6 +45,9 @@ bool ChatStore::load(const QString& path) {
         c.createdAt = o.value(QStringLiteral("createdAt")).toString();
         c.updatedAt = o.value(QStringLiteral("updatedAt")).toString();
         c.html = o.value(QStringLiteral("html")).toString();
+        c.pinned = o.value(QStringLiteral("pinned")).toBool(false);
+        c.folder = o.value(QStringLiteral("folder")).toString();
+        c.model = o.value(QStringLiteral("model")).toString();
         if (!c.id.isEmpty()) {
             items_.push_back(c);
         }
@@ -68,6 +71,9 @@ bool ChatStore::save() const {
         o.insert(QStringLiteral("createdAt"), c.createdAt);
         o.insert(QStringLiteral("updatedAt"), c.updatedAt);
         o.insert(QStringLiteral("html"), c.html);
+        o.insert(QStringLiteral("pinned"), c.pinned);
+        o.insert(QStringLiteral("folder"), c.folder);
+        o.insert(QStringLiteral("model"), c.model);
         arr.append(o);
     }
     root.insert(QStringLiteral("conversations"), arr);
@@ -83,6 +89,9 @@ bool ChatStore::save() const {
 QList<Conversation> ChatStore::conversations() const {
     QList<Conversation> out(items_.begin(), items_.end());
     std::sort(out.begin(), out.end(), [](const Conversation& a, const Conversation& b) {
+        if (a.pinned != b.pinned) {
+            return a.pinned;
+        }
         return a.updatedAt > b.updatedAt;
     });
     return out;
@@ -144,6 +153,36 @@ void ChatStore::mergeFrom(const ChatStore& other) {
             items_.push_back(c);
         }
     }
+}
+
+bool ChatStore::setPinned(const QString& id, bool pinned) {
+    for (auto& c : items_) {
+        if (c.id == id) {
+            c.pinned = pinned;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChatStore::setFolder(const QString& id, const QString& folder) {
+    for (auto& c : items_) {
+        if (c.id == id) {
+            c.folder = folder.trimmed();
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ChatStore::setModel(const QString& id, const QString& model) {
+    for (auto& c : items_) {
+        if (c.id == id) {
+            c.model = model.trimmed();
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ChatStore::removeConversation(const QString& id) {

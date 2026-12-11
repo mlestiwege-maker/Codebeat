@@ -16,6 +16,9 @@ struct Conversation {
     QString createdAt;  // ISO 8601 UTC
     QString updatedAt;  // ISO 8601 UTC
     QString html;
+    bool pinned{false};
+    QString folder;
+    QString model;  // empty = global default model
 };
 
 // Persistent multi-conversation store backed by one JSON file
@@ -32,7 +35,7 @@ public:
 
     const QString& path() const { return path_; }
 
-    // Sorted most-recently-updated first.
+    // Sorted pinned-first, then most-recently-updated first.
     QList<Conversation> conversations() const;
     const Conversation* find(const QString& id) const;
 
@@ -44,6 +47,9 @@ public:
     // suggestedTitle when the current title is still the default.
     bool upsertHtml(const QString& id, const QString& html, const QString& suggestedTitle = {});
     bool renameConversation(const QString& id, const QString& title);
+    bool setPinned(const QString& id, bool pinned);
+    bool setFolder(const QString& id, const QString& folder);
+    bool setModel(const QString& id, const QString& model);
     bool removeConversation(const QString& id);
 
     // Adopts conversations present in `other` but missing here (used when
