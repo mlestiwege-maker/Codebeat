@@ -8,9 +8,11 @@
 #include <QString>
 #include <QStringList>
 #include <QList>
+#include <QSet>
 #include <QTimer>
 
 #include "runtime/dashboard/chat_store.hpp"
+#include "runtime/dashboard/workflow_builder.hpp"
 #include "runtime/dashboard/system_stats.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/planner.hpp"
@@ -25,12 +27,16 @@
 QT_BEGIN_NAMESPACE
 class QTextEdit;
 class QLayout;
+class QFileSystemWatcher;
+class WorkflowsPanel;
 class QVBoxLayout;
 class QHBoxLayout;
 class QScrollArea;
 class QLineEdit;
 class QTextEdit;
 class QLayout;
+class QFileSystemWatcher;
+class WorkflowsPanel;
 class QVBoxLayout;
 class QHBoxLayout;
 class QScrollArea;
@@ -196,6 +202,13 @@ private:
     QString morningBriefingText();
     void refreshBatteryCacheAsync();
     void maybeContinueVoiceConversation();
+    void runWorkflowById(const QString& id);
+    void onWorkflowTimerTick();
+    void loadCustomWorkflows();
+    void saveCustomWorkflows() const;
+    void executeCustomWorkflow(const CustomWorkflowDef& def, const QString& filePath = {});
+    void refreshCustomFileWatchers();
+    void refreshWorkflowBuilder();
     void persistEnvValue(const QString& key, const QString& value);
     void refreshSettingsPickers();
     void checkReminders();
@@ -380,6 +393,14 @@ private:
     qint64 chatStoreMtimeMs_{0};
     ConversationsPanel* conversationsPanel_{nullptr};
     TasksPanel* tasksPanel_{nullptr};
+    WorkflowsPanel* workflowsPanel_{nullptr};
+    WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};
+    QTimer* workflowTimer_{nullptr};
+    QFileSystemWatcher* downloadWatcher_{nullptr};
+    QSet<QString> knownDownloadFiles_;
+    QList<CustomWorkflowDef> customWorkflows_;
+    QJsonObject workflowLastRun_;
+    bool workflowLastRunLoaded_{false};
     int tasksPageIndex_{-1};
     QWidget* briefingCard_{nullptr};
     QLabel* briefingText_{nullptr};

@@ -41,6 +41,8 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QFileDialog>
+#include <QFileSystemWatcher>
+#include <QUuid>
 #include <QMenu>
 #include <QInputDialog>
 #include <QSaveFile>
@@ -76,6 +78,7 @@
 #include "runtime/dashboard/conversations_panel.hpp"
 #include "runtime/dashboard/markdown_html.hpp"
 #include "runtime/dashboard/tasks_panel.hpp"
+#include "runtime/dashboard/workflow_builder.hpp"
 #include "runtime/dashboard/dock_bar.hpp"
 
 #include <pwd.h>
@@ -3483,6 +3486,14 @@ void MainWindow::handleStandbyTranscript(const QString& rawText) {
     }
     if (heardWakeWord) {
         voiceConversationActive_ = true;
+        const QString loweredNorm = normalized.toLower();
+        for (const auto& def : customWorkflows_) {
+            if (def.enabled && def.triggerType == QStringLiteral("wake_phrase") &&
+                !def.triggerParam.isEmpty() && loweredNorm.contains(def.triggerParam.toLower())) {
+                executeCustomWorkflow(def);
+                return;
+            }
+        }
     }
 
     standby_arm_command_window_ = false;
@@ -5074,6 +5085,38 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         checkReminders();
     });
     reminder_timer_->start();
+
+    workflowTimer_ = new QTimer(this);
+    workflowTimer_->setInterval(30000);
+    QObject::connect(workflowTimer_, &QTimer::timeout, this, [this]() { onWorkflowTimerTick(); });
+    workflowTimer_->start();
+
+    downloadWatcher_ = new QFileSystemWatcher(this);
+    QObject::connect(downloadWatcher_, &QFileSystemWatcher::directoryChanged, this,
+                     [this](const QString& dirPath) {
+                         QSet<QString> current;
+                         for (const auto& info : QDir(dirPath).entryInfoList(QDir::Files)) {
+                             current.insert(info.absoluteFilePath());
+                         }
+                         for (const auto& path : current) {
+                             if (knownDownloadFiles_.contains(path)) {
+                                 continue;
+                             }
+                             for (const auto& def : customWorkflows_) {
+                                 if (!def.enabled || def.triggerType != QStringLiteral("file_watch")) {
+                                     continue;
+                                 }
+                                 const QString watched = def.triggerParam.isEmpty()
+                                     ? QDir::homePath() + QStringLiteral("/Downloads")
+                                     : def.triggerParam;
+                                 if (QDir(watched).absolutePath() == QDir(dirPath).absolutePath()) {
+                                     executeCustomWorkflow(def, path);
+                                 }
+                             }
+                         }
+                         knownDownloadFiles_ = current;
+                     });
+    loadCustomWorkflows();
     loadReminders();
     buildDashboardUi();
     loadChat();
@@ -5160,6 +5203,199 @@ void MainWindow::resizeEvent(QResizeEvent* event) {
         homeBackdrop_->lower();
     }
 }
+
+void MainWindow::runWorkflowById(const QString& id) {
+    static const QMap<QString, QString> workflowLabels = {
+        {"start_coding", "Start Coding Session"}, {"daily_check", "Daily System Check"},
+        {"security_scan", "Security Scan"}, {"backup_workspace", "Backup Workspace"},
+    };
+    pushNotification("Workflow ran: " + workflowLabels.value(id, id));
+    if (id == "start_coding") {
+        runQuickAction("open vs code");
+        runQuickAction("open chrome");
+        runQuickAction("open terminal");
+    } else if (id == "daily_check") {
+        runQuickAction("check battery");
+        runQuickAction("show running processes");
+        runQuickAction("status");
+    } else if (id == "security_scan") {
+        chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[Security Scan]</span>");
+        chatView_->append(safetySummary().toHtmlEscaped());
+    } else if (id == "backup_workspace") {
+        const QDir root(codebeatRootDir());
+        const QString stamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
+        const QString backupDir = root.absoluteFilePath("data/backups/" + stamp);
+        QDir().mkpath(backupDir);
+        int copied = 0;
+        for (const QString& rel : {"data/processed/reminders.json", "data/raw/plugins/commands.json", ".env"}) {
+            const QString src = root.absoluteFilePath(rel);
+            if (QFile::exists(src)) {
+                QFile::copy(src, backupDir + "/" + QFileInfo(rel).fileName());
+                ++copied;
+            }
+        }
+        chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[Backup Workspace]</span>");
+        chatView_->append(QString("Copied %1 file(s) to %2").arg(copied).arg(backupDir).toHtmlEscaped());
+    }
+}
+
+void MainWindow::loadCustomWorkflows() {
+    customWorkflows_.clear();
+    QFile f(codebeatRootDir() + "/data/processed/workflows_custom.json");
+    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(f.readAll(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isArray()) {
+            for (const auto& v : doc.array()) {
+                const auto o = v.toObject();
+                CustomWorkflowDef def;
+                def.id = o.value(QStringLiteral("id")).toString();
+                def.name = o.value(QStringLiteral("name")).toString();
+                def.triggerType = o.value(QStringLiteral("triggerType")).toString(QStringLiteral("manual"));
+                def.triggerParam = o.value(QStringLiteral("triggerParam")).toString();
+                def.actionType = o.value(QStringLiteral("actionType")).toString(QStringLiteral("speak"));
+                def.actionParam = o.value(QStringLiteral("actionParam")).toString();
+                def.enabled = o.value(QStringLiteral("enabled")).toBool(true);
+                if (!def.id.isEmpty()) {
+                    customWorkflows_.append(def);
+                }
+            }
+        }
+    }
+    refreshCustomFileWatchers();
+}
+
+void MainWindow::saveCustomWorkflows() const {
+    QJsonArray arr;
+    for (const auto& def : customWorkflows_) {
+        QJsonObject o;
+        o.insert(QStringLiteral("id"), def.id);
+        o.insert(QStringLiteral("name"), def.name);
+        o.insert(QStringLiteral("triggerType"), def.triggerType);
+        o.insert(QStringLiteral("triggerParam"), def.triggerParam);
+        o.insert(QStringLiteral("actionType"), def.actionType);
+        o.insert(QStringLiteral("actionParam"), def.actionParam);
+        o.insert(QStringLiteral("enabled"), def.enabled);
+        arr.append(o);
+    }
+    const QString path = codebeatRootDir() + "/data/processed/workflows_custom.json";
+    QDir().mkpath(codebeatRootDir() + "/data/processed");
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        f.write(QJsonDocument(arr).toJson(QJsonDocument::Indented));
+        f.commit();
+    }
+}
+
+void MainWindow::refreshCustomFileWatchers() {
+    if (downloadWatcher_ == nullptr) {
+        return;
+    }
+    downloadWatcher_->removePaths(downloadWatcher_->directories());
+    knownDownloadFiles_.clear();
+    for (const auto& def : customWorkflows_) {
+        if (!def.enabled || def.triggerType != QStringLiteral("file_watch")) {
+            continue;
+        }
+        const QString dirPath = def.triggerParam.isEmpty()
+            ? QDir::homePath() + QStringLiteral("/Downloads")
+            : def.triggerParam;
+        if (QDir(dirPath).exists()) {
+            downloadWatcher_->addPath(dirPath);
+            for (const auto& info : QDir(dirPath).entryInfoList(QDir::Files)) {
+                knownDownloadFiles_.insert(info.absoluteFilePath());
+            }
+        }
+    }
+}
+
+void MainWindow::refreshWorkflowBuilder() {
+    if (workflowBuilderPanel_ != nullptr) {
+        workflowBuilderPanel_->setWorkflows(customWorkflows_);
+    }
+}
+
+void MainWindow::executeCustomWorkflow(const CustomWorkflowDef& def, const QString& filePath) {
+    const QString param = QString(def.actionParam).replace(QStringLiteral("{file}"), filePath);
+    if (def.actionType == QStringLiteral("open_app")) {
+        runQuickAction(QStringLiteral("open ") + param);
+    } else if (def.actionType == QStringLiteral("speak")) {
+        speakText(param);
+    } else if (def.actionType == QStringLiteral("remind")) {
+        reminders_.push_back({param, QDateTime::currentSecsSinceEpoch(), false});
+        saveReminders();
+        refreshTasksPanel();
+        speakText(QStringLiteral("Reminder, Sir: ") + param);
+    } else if (def.actionType == QStringLiteral("run_command")) {
+        bool needsConfirm = false;
+        if (!isCommandAllowed(param, needsConfirm) || needsConfirm) {
+            pushNotification(QStringLiteral("Workflow '%1' blocked: command needs confirmation").arg(def.name));
+            return;
+        }
+        QProcess::startDetached("/bin/sh", {"-c", param});
+    } else if (def.actionType == QStringLiteral("open_url")) {
+        QProcess::startDetached("xdg-open", {param});
+    }
+    pushNotification(QStringLiteral("Workflow ran: ") + def.name);
+}
+
+void MainWindow::onWorkflowTimerTick() {
+    if (!workflowLastRunLoaded_) {
+        workflowLastRunLoaded_ = true;
+        workflowLastRun_ = loadProfile().value(QStringLiteral("workflow_last_run")).toObject();
+    }
+    const QDateTime now = QDateTime::currentDateTime();
+    const QString todayStr = now.date().toString(Qt::ISODate);
+    auto markRun = [&](const QString& key) {
+        workflowLastRun_.insert(key, todayStr);
+        auto prof = loadProfile();
+        prof.insert(QStringLiteral("workflow_last_run"), workflowLastRun_);
+        saveProfile(prof);
+    };
+    auto dueToday = [&](const QString& key, const QTime& at, bool weeklyMonday) {
+        if (weeklyMonday && now.date().dayOfWeek() != 1) {
+            return false;
+        }
+        if (now.time() < at) {
+            return false;
+        }
+        return workflowLastRun_.value(key).toString() != todayStr;
+    };
+
+    struct BuiltinSchedule {
+        const char* id;
+        QTime at;
+        bool weeklyMonday;
+    };
+    const BuiltinSchedule builtins[] = {
+        {"daily_check", QTime(9, 0), false},
+        {"security_scan", QTime(9, 0), true},
+        {"backup_workspace", QTime(18, 0), false},
+    };
+    for (const auto& b : builtins) {
+        if (workflowsPanel_ != nullptr && workflowsPanel_->isWorkflowEnabled(QString::fromLatin1(b.id)) &&
+            dueToday(QString::fromLatin1(b.id), b.at, b.weeklyMonday)) {
+            runWorkflowById(QString::fromLatin1(b.id));
+            markRun(QString::fromLatin1(b.id));
+        }
+    }
+
+    for (const auto& def : customWorkflows_) {
+        if (!def.enabled || def.triggerType != QStringLiteral("schedule_daily")) {
+            continue;
+        }
+        const QTime at = QTime::fromString(def.triggerParam, QStringLiteral("HH:mm"));
+        if (!at.isValid()) {
+            continue;
+        }
+        const QString key = QStringLiteral("custom:") + def.id;
+        if (dueToday(key, at, false)) {
+            executeCustomWorkflow(def);
+            markRun(key);
+        }
+    }
+}
+
 
 void MainWindow::buildDashboardUi() {
     using namespace codebeat::dashboard::theme;
@@ -6098,9 +6334,63 @@ auto* inputSection = new QFrame(chatFrame);
     // Workflows / Plugins / AI Models live on their nav pages now; the
     // bottom row is the mockup's four home cards.
     auto* workflowsBottom = new WorkflowsPanel(workflowsPageHost);
+    workflowsPanel_ = workflowsBottom;
     if (workflowsPageLayout != nullptr) {
         workflowsPageLayout->addWidget(workflowsBottom);
+        workflowBuilderPanel_ = new WorkflowBuilderPanel(workflowsPageHost);
+        workflowsPageLayout->addWidget(workflowBuilderPanel_);
         workflowsPageLayout->addStretch();
+        QObject::connect(workflowBuilderPanel_, &WorkflowBuilderPanel::saveRequested, this,
+                         [this](const CustomWorkflowDef& defIn) {
+                             CustomWorkflowDef def = defIn;
+                             if (def.id.isEmpty()) {
+                                 def.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+                             }
+                             bool replaced = false;
+                             for (auto& w : customWorkflows_) {
+                                 if (w.id == def.id) {
+                                     w = def;
+                                     replaced = true;
+                                 }
+                             }
+                             if (!replaced) {
+                                 customWorkflows_.append(def);
+                             }
+                             saveCustomWorkflows();
+                             refreshCustomFileWatchers();
+                             refreshWorkflowBuilder();
+                             pushNotification(QStringLiteral("Workflow saved: ") + def.name);
+                         });
+        QObject::connect(workflowBuilderPanel_, &WorkflowBuilderPanel::runRequested, this,
+                         [this](const QString& id) {
+                             for (const auto& def : customWorkflows_) {
+                                 if (def.id == id) {
+                                     executeCustomWorkflow(def);
+                                 }
+                             }
+                         });
+        QObject::connect(workflowBuilderPanel_, &WorkflowBuilderPanel::deleteRequested, this,
+                         [this](const QString& id) {
+                             for (int i = customWorkflows_.size() - 1; i >= 0; --i) {
+                                 if (customWorkflows_.at(i).id == id) {
+                                     customWorkflows_.removeAt(i);
+                                 }
+                             }
+                             saveCustomWorkflows();
+                             refreshCustomFileWatchers();
+                             refreshWorkflowBuilder();
+                         });
+        QObject::connect(workflowBuilderPanel_, &WorkflowBuilderPanel::enabledToggled, this,
+                         [this](const QString& id, bool on) {
+                             for (auto& def : customWorkflows_) {
+                                 if (def.id == id) {
+                                     def.enabled = on;
+                                 }
+                             }
+                             saveCustomWorkflows();
+                             refreshCustomFileWatchers();
+                         });
+        refreshWorkflowBuilder();
     }
     auto* pluginsBottom = new PluginsPanel(pluginsPageHost);
     auto* modelsBottom = new ModelsPanel(pluginsPageHost);
@@ -6358,42 +6648,8 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     QObject::connect(quickActions, &QuickActionsPanel::runCommandRequested, this,
                       [this]() { titleBar_->searchInput()->setFocus(); });
 
-    QObject::connect(workflowsBottom, &WorkflowsPanel::workflowTriggered, this, [this](const QString& id) {
-        static const QMap<QString, QString> workflowLabels = {
-            {"start_coding", "Start Coding Session"}, {"daily_check", "Daily System Check"},
-            {"security_scan", "Security Scan"}, {"backup_workspace", "Backup Workspace"},
-        };
-        pushNotification("Workflow ran: " + workflowLabels.value(id, id));
-        if (id == "start_coding") {
-            runQuickAction("open vs code");
-            runQuickAction("open chrome");
-            runQuickAction("open terminal");
-        } else if (id == "daily_check") {
-            runQuickAction("check battery");
-            runQuickAction("show running processes");
-            runQuickAction("status");
-        } else if (id == "security_scan") {
-            chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[Security Scan]</span>");
-            chatView_->append(safetySummary().toHtmlEscaped());
-        } else if (id == "backup_workspace") {
-            const QString appDir = QCoreApplication::applicationDirPath();
-            QDir root(appDir);
-            root.cdUp();
-            const QString stamp = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
-            const QString backupDir = root.absoluteFilePath("data/backups/" + stamp);
-            QDir().mkpath(backupDir);
-            int copied = 0;
-            for (const QString& rel : {"data/processed/reminders.json", "data/raw/plugins/commands.json", ".env"}) {
-                const QString src = root.absoluteFilePath(rel);
-                if (QFile::exists(src)) {
-                    QFile::copy(src, backupDir + "/" + QFileInfo(rel).fileName());
-                    ++copied;
-                }
-            }
-            chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[Backup Workspace]</span>");
-            chatView_->append(QString("Copied %1 file(s) to %2").arg(copied).arg(backupDir).toHtmlEscaped());
-        }
-    });
+    QObject::connect(workflowsBottom, &WorkflowsPanel::workflowTriggered, this,
+                     [this](const QString& id) { runWorkflowById(id); });
 
     QObject::connect(pluginsBottom, &PluginsPanel::pluginTriggered, this,
                       [this](const QString& trigger) {

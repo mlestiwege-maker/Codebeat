@@ -91,6 +91,8 @@ if(CODEBEAT_BUILD_GUI)
             runtime/dashboard/markdown_html.cpp
             runtime/dashboard/tasks_panel.hpp
             runtime/dashboard/tasks_panel.cpp
+            runtime/dashboard/workflow_builder.hpp
+            runtime/dashboard/workflow_builder.cpp
         )
         target_link_libraries(codebeat_gui PRIVATE Qt6::Widgets Qt6::Concurrent codebeat_core)
         target_compile_definitions(codebeat_gui PRIVATE CODEBEAT_HAS_QT=1)

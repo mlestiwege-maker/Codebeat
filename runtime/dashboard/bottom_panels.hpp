@@ -41,6 +41,8 @@ class WorkflowsPanel final : public QWidget {
 public:
     explicit WorkflowsPanel(QWidget* parent = nullptr);
 
+    bool isWorkflowEnabled(const QString& id) const { return enabled_.value(id, false); }
+
 signals:
     // id is one of "start_coding" / "daily_check" / "backup_workspace" / "security_scan".
     void workflowTriggered(const QString& id);
