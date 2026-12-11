@@ -2,6 +2,8 @@
 
 Codebeat is a local, privacy-first AI assistant built from scratch in C++20 with a Qt6 desktop shell, face/passkey authentication, voice control, system command execution, persistent memory, and an optional local LLM backend via Ollama.
 
+**100% free and local by default** — no API keys, accounts, or cloud services required. The LLM runs on your machine via Ollama (free binaries/models), speech-to-text is local Whisper, TTS uses speech-dispatcher/espeak (Piper optional), and face/voice matching runs locally with OpenCV/NumPy. OpenAI-compatible routing exists but is **off by default** and purely optional.
+
 ## Features
 
 - C++20 ML engine: tensor ops, autodiff tape, AdamW optimizer

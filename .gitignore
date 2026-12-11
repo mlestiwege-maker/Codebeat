@@ -35,3 +35,6 @@ data/logs/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Generated charts (user data)
+data/charts/

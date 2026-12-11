@@ -374,7 +374,7 @@ if (toolName == "generate_chart") {
         const QString appDir = QCoreApplication::applicationDirPath();
         QDir d(appDir);
         d.cdUp();
-        const QString chartDir = d.absoluteFilePath("data/charts");
+        const QString chartDir = codebeatRootDir() + "/data/charts";
         QDir().mkpath(chartDir);
         const QString chartId = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss");
         const QString chartFile = chartDir + "/chart_" + chartId + ".json";
@@ -4637,7 +4637,85 @@ QString MainWindow::generateAssistantReply(const QString& rawText) {
     // in this function already works.
 if (lowered == "generate chart" || lowered.startsWith("generate chart ")) {
         handled = true;
-        return "Use the AI chat to generate charts. Try: \"Create a bar chart of monthly sales\" or \"Show me a pie chart of market share\".";
+        QString rest = text.mid(QStringLiteral("generate chart").length()).trimmed();
+        const QString restLower = lowered.mid(QStringLiteral("generate chart").length()).trimmed();
+        QString chartType = QStringLiteral("bar");
+        for (const char* t : {"bar", "line", "pie", "doughnut", "radar"}) {
+            const QString typeName = QString::fromLatin1(t);
+            if (restLower == typeName || restLower.startsWith(typeName + QStringLiteral(" "))) {
+                chartType = typeName;
+                rest = rest.mid(typeName.size()).trimmed();
+                break;
+            }
+        }
+        QJsonArray labels;
+        QJsonArray data;
+        bool parsed = false;
+        if (rest.contains(QLatin1Char('|'))) {
+            const QStringList sides = rest.split(QLatin1Char('|'));
+            if (sides.size() == 2) {
+                const QStringList labelParts = sides.at(0).split(QLatin1Char(','), Qt::SkipEmptyParts);
+                const QStringList valueParts = sides.at(1).split(QLatin1Char(','), Qt::SkipEmptyParts);
+                parsed = !labelParts.isEmpty() && labelParts.size() == valueParts.size();
+                if (parsed) {
+                    for (const auto& lp : labelParts) {
+                        labels.append(lp.trimmed());
+                    }
+                    for (const auto& vp : valueParts) {
+                        bool ok = false;
+                        const double v = vp.trimmed().toDouble(&ok);
+                        parsed = parsed && ok;
+                        data.append(v);
+                    }
+                }
+            }
+        } else if (!rest.isEmpty()) {
+            parsed = true;
+            const QStringList segments = rest.split(QLatin1Char(','), Qt::SkipEmptyParts);
+            if (segments.isEmpty()) {
+                parsed = false;
+            }
+            for (const auto& seg : segments) {
+                const int eq = seg.lastIndexOf(QLatin1Char('='));
+                if (eq <= 0) {
+                    parsed = false;
+                    break;
+                }
+                bool ok = false;
+                const double v = seg.mid(eq + 1).trimmed().toDouble(&ok);
+                if (!ok) {
+                    parsed = false;
+                    break;
+                }
+                labels.append(seg.left(eq).trimmed());
+                data.append(v);
+            }
+            parsed = parsed && !labels.isEmpty() && labels.size() == data.size();
+        }
+        if (!parsed) {
+            return "Usage: generate chart bar Jan=10, Feb=25, Mar=15 — or — generate chart pie Work,Study,Rest | 40,35,25. "
+                   "Types: bar, line, pie, doughnut, radar.";
+        }
+        QJsonObject args;
+        args.insert(QStringLiteral("chart_type"), chartType);
+        args.insert(QStringLiteral("title"), chartType.left(1).toUpper() + chartType.mid(1) + QStringLiteral(" chart"));
+        args.insert(QStringLiteral("labels"), labels);
+        args.insert(QStringLiteral("data"), data);
+        args.insert(QStringLiteral("dataset_label"), QStringLiteral("Data"));
+        args.insert(QStringLiteral("color_scheme"), QStringLiteral("neon"));
+        const QString result = handleToolCall(
+            QStringLiteral("generate_chart"),
+            QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact)));
+        QMetaObject::invokeMethod(
+            this,
+            [this]() {
+                if (chartsPanel_ != nullptr) {
+                    chartsPanel_->refreshCharts();
+                }
+                workspaceTabBar_->setCurrentIndex(chartsTabIndex_);
+            },
+            Qt::QueuedConnection);
+        return result;
     }
 
 if (lowered == "charts" || lowered == "list charts") {
@@ -4649,7 +4727,7 @@ if (lowered == "charts" || lowered == "list charts") {
         const QString appDir = QCoreApplication::applicationDirPath();
         QDir d(appDir);
         d.cdUp();
-        const QString chartDir = d.absoluteFilePath("data/charts");
+        const QString chartDir = codebeatRootDir() + "/data/charts";
         QDir dir(chartDir);
         if (!dir.exists()) {
             return "No charts stored yet. Ask me to generate a chart!";
@@ -4682,7 +4760,7 @@ if (lowered == "charts" || lowered == "list charts") {
         const QString appDir = QCoreApplication::applicationDirPath();
         QDir d(appDir);
         d.cdUp();
-        const QString chartDir = d.absoluteFilePath("data/charts");
+        const QString chartDir = codebeatRootDir() + "/data/charts";
         const auto name = lowered.startsWith("view chart") ? text.mid(11).trimmed() : text.mid(11).trimmed();
         if (name.isEmpty()) {
             return "Usage: view chart <name>";
@@ -5721,13 +5799,13 @@ auto* inputSection = new QFrame(chatFrame);
         const QString appDir = QCoreApplication::applicationDirPath();
         QDir d(appDir);
         d.cdUp();
-        chartsPanel_->setChartDir(d.absoluteFilePath("data/charts"));
+        chartsPanel_->setChartDir(codebeatRootDir() + "/data/charts");
     }
     QObject::connect(chartsPanel_, &ChartsPanel::chartOpenRequested, this, [this](const QString& chartId) {
         const QString appDir = QCoreApplication::applicationDirPath();
         QDir d(appDir);
         d.cdUp();
-        const QString chartDir = d.absoluteFilePath("data/charts");
+        const QString chartDir = codebeatRootDir() + "/data/charts";
         const QString htmlFile = chartDir + "/chart_" + chartId + ".html";
         if (QFile::exists(htmlFile)) {
             QProcess::startDetached("xdg-open", {htmlFile});
