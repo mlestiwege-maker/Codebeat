@@ -8182,27 +8182,118 @@ void MainWindow::ensureChatStoreLoaded() {
     chatStoreInitialized_ = true;
     const QString path = codebeatRootDir() + "/data/processed/conversations.json";
     chatStore_.load(path);
+
+    const auto splitBanners = [](const QString& html) -> QStringList {
+        const QString marker = QStringLiteral("[⚡ NEW CHAT]");
+        QStringList parts;
+        int segStart = 0;
+        int searchFrom = 0;
+        while (true) {
+            const int idx = html.indexOf(marker, searchFrom);
+            if (idx < 0) {
+                parts.append(html.mid(segStart));
+                break;
+            }
+            if (idx > segStart) {
+                parts.append(html.mid(segStart, idx - segStart));
+            }
+            segStart = idx;
+            searchFrom = idx + marker.length();  // advance past this marker (was: infinite loop)
+        }
+        QStringList keep;
+        for (const auto& part : parts) {
+            // Drop content-free preamble fragments (doctype/head/style
+            // before the first banner) — they carry no conversation.
+            const bool hasTurn = part.contains(QStringLiteral("You:")) ||
+                                 part.contains(QStringLiteral("Codebeat:"));
+            if (hasTurn) {
+                keep.append(part);
+            }
+        }
+        return keep.isEmpty() ? QStringList{html} : keep;
+    };
+
+    // Retro-split: a migrated conversation whose HTML contains several
+    // "[⚡ NEW CHAT]" banners is really several chats glued together.
+    bool repaired = false;
+    for (const auto& conv : chatStore_.conversations()) {
+        const QStringList segments = splitBanners(conv.html);
+        if (segments.size() <= 1) {
+            continue;
+        }
+        chatStore_.removeConversation(conv.id);
+        for (int i = 0; i < segments.size(); ++i) {
+            QString title = codebeat::dashboard::ChatStore::deriveTitleFromHtml(segments.at(i));
+            if (title.isEmpty()) {
+                title = (i == 0) ? conv.title : QStringLiteral("Previous conversation");
+            }
+            const QString newId = (i == 0) ? conv.id : chatStore_.createConversation(title);
+            if (i > 0) {
+                chatStore_.setFolder(newId, conv.folder);
+                chatStore_.setModel(newId, conv.model);
+            }
+            chatStore_.upsertHtml(newId, segments.at(i), title);
+            if (i == 0 && conv.pinned) {
+                chatStore_.setPinned(newId, true);
+            }
+        }
+        if (chatStore_.activeId() == conv.id) {
+            chatStore_.setActiveId(conv.id);
+        }
+        repaired = true;
+    }
+    if (repaired) {
+        chatStore_.save();
+    }
+
     if (chatStore_.count() == 0) {
-        // One-time migration from the legacy single-blob history.
+        // One-time migration from the legacy single-blob history, split at
+        // New-Chat banners so each old thread gets its own list entry.
         QFile legacy(codebeatRootDir() + "/data/processed/chat_history.html");
         if (legacy.open(QIODevice::ReadOnly | QIODevice::Text)) {
             const QString html = QString::fromUtf8(legacy.readAll());
             legacy.close();
             if (!html.trimmed().isEmpty()) {
-                QString title = codebeat::dashboard::ChatStore::deriveTitleFromHtml(html);
-                if (title.isEmpty()) {
-                    title = QStringLiteral("Previous conversation");
+                const QStringList segments = splitBanners(html);
+                QString firstId;
+                for (const auto& segment : segments) {
+                    QString title = codebeat::dashboard::ChatStore::deriveTitleFromHtml(segment);
+                    if (title.isEmpty()) {
+                        title = QStringLiteral("Previous conversation");
+                    }
+                    const QString id = chatStore_.createConversation(title);
+                    chatStore_.upsertHtml(id, segment);
+                    if (firstId.isEmpty()) {
+                        firstId = id;
+                    }
                 }
-                const QString id = chatStore_.createConversation(title);
-                chatStore_.upsertHtml(id, html);
-                chatStore_.setActiveId(id);
-                chatStore_.save();
+                if (!firstId.isEmpty()) {
+                    chatStore_.setActiveId(firstId);
+                    chatStore_.save();
+                }
             }
         }
     }
     if (!chatStore_.activeId().isEmpty()) {
         activeConversationId_ = chatStore_.activeId();
     }
+
+    // Session-per-launch: returning after a break (>30 min since the last
+    // activity in the active thread) opens a fresh conversation instead of
+    // appending forever to the same one — previous chats stay listed.
+    // (Decided here, on first store load of this process, because other
+    // startup paths may load the store before loadChat() runs.)
+    if (const auto* cur = chatStore_.find(activeConversationId_); cur != nullptr) {
+        const QDateTime last = QDateTime::fromString(cur->updatedAt, Qt::ISODate);
+        if (last.isValid() && cur->html.contains(QStringLiteral("You:")) &&
+            last.secsTo(QDateTime::currentDateTimeUtc()) > 30 * 60) {
+            activeConversationId_ = chatStore_.createConversation(QStringLiteral("New Chat"));
+            chatStore_.setActiveId(activeConversationId_);
+            chatStore_.save();
+            pendingSessionSplit_ = true;
+        }
+    }
+
     chatStoreMtimeMs_ = QFileInfo(path).lastModified().toMSecsSinceEpoch();
     qInfo() << "[chat] store:" << path << "conversations:" << chatStore_.count()
             << "active:" << activeConversationId_;
@@ -8399,8 +8490,15 @@ void MainWindow::loadChat() {
                                      : convs.first().id;
         chatStore_.setActiveId(activeConversationId_);
     }
-    if (const auto* conv = chatStore_.find(activeConversationId_);
-        conv != nullptr && !conv->html.isEmpty()) {
+
+    if (pendingSessionSplit_) {
+        pendingSessionSplit_ = false;
+        chatView_->clear();
+        chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ NEW CHAT]</span>");
+        chatView_->append("<span style='color: #00ffff;'>New conversation started. What would you like to work on?</span>");
+        saveChat();
+    } else if (const auto* conv = chatStore_.find(activeConversationId_);
+               conv != nullptr && !conv->html.isEmpty()) {
         chatView_->setHtml(conv->html);
     }
     if (!chatModelsLoaded_) {

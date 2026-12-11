@@ -405,6 +405,7 @@ private:
     codebeat::dashboard::ChatStore chatStore_;
     QString activeConversationId_{};
     bool chatStoreInitialized_{false};
+    bool pendingSessionSplit_{false};
     qint64 chatStoreMtimeMs_{0};
     ConversationsPanel* conversationsPanel_{nullptr};
     QComboBox* chatModelCombo_{nullptr};
