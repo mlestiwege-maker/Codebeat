@@ -83,6 +83,10 @@ if(CODEBEAT_BUILD_GUI)
             runtime/dashboard/ring_gauge.cpp
             runtime/dashboard/dock_bar.hpp
             runtime/dashboard/dock_bar.cpp
+            runtime/dashboard/chat_store.hpp
+            runtime/dashboard/chat_store.cpp
+            runtime/dashboard/conversations_panel.hpp
+            runtime/dashboard/conversations_panel.cpp
         )
         target_link_libraries(codebeat_gui PRIVATE Qt6::Widgets Qt6::Concurrent codebeat_core)
         target_compile_definitions(codebeat_gui PRIVATE CODEBEAT_HAS_QT=1)

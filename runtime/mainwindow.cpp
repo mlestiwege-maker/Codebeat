@@ -35,6 +35,7 @@
 #include <QTextCursor>
 #include <QTabBar>
 #include <QStackedWidget>
+#include <QInputDialog>
 #include <QMessageBox>
 #include <QShortcut>
 #include <QToolButton>
@@ -64,6 +65,7 @@
 #include "runtime/dashboard/brain_icon.hpp"
 #include "runtime/dashboard/brain_orb.hpp"
 #include "runtime/dashboard/home_backdrop.hpp"
+#include "runtime/dashboard/conversations_panel.hpp"
 #include "runtime/dashboard/dock_bar.hpp"
 
 #include <pwd.h>
@@ -3248,6 +3250,9 @@ void MainWindow::setHeroVisible(bool visible) {
     if (chatView_ != nullptr) {
         chatView_->setVisible(!visible);
     }
+    if (conversationsPanel_ != nullptr) {
+        conversationsPanel_->setVisible(!visible);
+    }
     if (inputSection_ != nullptr) {
         inputSection_->setVisible(!visible);
     }
@@ -5317,6 +5322,27 @@ void MainWindow::buildDashboardUi() {
         heroScroll_->setWidget(heroFrame_);
         chatLayout->addWidget(heroScroll_, 2);
 
+        auto* chatSplitLayout = new QHBoxLayout();
+        chatSplitLayout->setSpacing(10);
+        conversationsPanel_ = new ConversationsPanel(chatPage);
+        conversationsPanel_->setVisible(false);  // shown by setHeroVisible(false)
+        chatSplitLayout->addWidget(conversationsPanel_);
+        QObject::connect(conversationsPanel_, &ConversationsPanel::conversationSelected, this,
+                         [this](const QString& id) { switchToConversation(id); });
+        QObject::connect(conversationsPanel_, &ConversationsPanel::newChatRequested, this,
+                         [this]() { startNewConversation(); });
+        QObject::connect(conversationsPanel_, &ConversationsPanel::conversationDeleted, this,
+                         [this](const QString& id) { deleteConversationById(id); });
+        QObject::connect(conversationsPanel_, &ConversationsPanel::renameRequested, this,
+                         [this](const QString& id) { renameConversationById(id); });
+        auto* chatMainCol = new QWidget(chatPage);
+        chatMainCol->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
+        auto* chatMainLayout = new QVBoxLayout(chatMainCol);
+        chatMainLayout->setContentsMargins(0, 0, 0, 0);
+        chatMainLayout->setSpacing(8);
+        chatSplitLayout->addWidget(chatMainCol, 1);
+        chatLayout->addLayout(chatSplitLayout, 1);
+
         auto* searchRow = new QHBoxLayout();
         searchRow->setSpacing(8);
         chatSearchInput_ = new QLineEdit(chatPage);
@@ -5355,7 +5381,7 @@ void MainWindow::buildDashboardUi() {
                     "QPushButton:hover { border: 1px solid %4; }")
                 .arg(kBgInset, kTextSecondary, kBorder, kAccentPurple));
         searchRow->addWidget(detailedBtn);
-        chatLayout->addLayout(searchRow);
+        chatMainLayout->addLayout(searchRow);
         chatSearchRow_ = searchRow;
 
         QObject::connect(chatSearchInput_, &QLineEdit::textChanged, this,
@@ -5515,7 +5541,7 @@ auto* inputSection = new QFrame(chatFrame);
         chartsBtn->setVisible(false);  // Charts page stays reachable from the sidebar/dock
 
         chatFrameLayout->addWidget(inputSection);
-        chatLayout->addWidget(chatFrame, 1);
+        chatMainLayout->addWidget(chatFrame, 1);
 
         QObject::connect(sendBtn, &QPushButton::clicked, this, &MainWindow::onSend);
         input_->installEventFilter(this);
@@ -5816,12 +5842,7 @@ auto* inputSection = new QFrame(chatFrame);
     });
 
 QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
-        chatView_->clear();
-        chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ NEW CHAT]</span>");
-        chatView_->append("<span style='color: #00ffff;'>New conversation started. What would you like to work on?</span>");
-        setHeroVisible(false);
-        workspaceTabBar_->setCurrentIndex(0);
-        saveChat();
+        startNewConversation();
     });
 
     QObject::connect(navSidebar_, &NavSidebar::conversationSelected, this, [this](const QString& group) {
@@ -6414,41 +6435,169 @@ void MainWindow::saveReminders() const {
     }
 }
 
-void MainWindow::loadChat() {
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir d(appDir);
-    d.cdUp();
-    const QString path = d.absoluteFilePath("data/processed/chat_history.html");
-
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        return;
-    }
-
-    const auto html = f.readAll();
-    f.close();
-
-    if (!html.isEmpty() && chatView_ != nullptr) {
-        chatView_->setHtml(html);
-    }
-}
-
-void MainWindow::saveChat() const {
+void MainWindow::saveChat() {
     if (chatView_ == nullptr) {
         return;
     }
+    ensureChatStoreLoaded();
+    if (activeConversationId_.isEmpty()) {
+        activeConversationId_ = chatStore_.createConversation(QStringLiteral("New Chat"));
+        chatStore_.setActiveId(activeConversationId_);
+    }
+    const QString html = chatView_->toHtml();
+    QString suggested;
+    const auto* cur = chatStore_.find(activeConversationId_);
+    if (cur == nullptr || cur->title.isEmpty() || cur->title == QStringLiteral("New Chat")) {
+        suggested = codebeat::dashboard::ChatStore::deriveTitleFromHtml(html);
+    }
+    chatStore_.upsertHtml(activeConversationId_, html, suggested);
+    chatStore_.save();
 
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QDir d(appDir);
-    d.cdUp();
-    const QString path = d.absoluteFilePath("data/processed/chat_history.html");
-    QDir().mkpath(d.absoluteFilePath("data/processed"));
-
-    QFile f(path);
+    // Legacy mirror: keep chat_history.html in sync for anything that
+    // still reads the old single-blob format.
+    const QString legacyPath = codebeatRootDir() + "/data/processed/chat_history.html";
+    QDir().mkpath(codebeatRootDir() + "/data/processed");
+    QFile f(legacyPath);
     if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        f.write(chatView_->toHtml().toUtf8());
+        f.write(html.toUtf8());
         f.close();
     }
+    refreshConversationsPanel();
+}
+
+void MainWindow::ensureChatStoreLoaded() {
+    if (chatStoreInitialized_) {
+        return;
+    }
+    chatStoreInitialized_ = true;
+    const QString path = codebeatRootDir() + "/data/processed/conversations.json";
+    chatStore_.load(path);
+    if (chatStore_.count() == 0) {
+        // One-time migration from the legacy single-blob history.
+        QFile legacy(codebeatRootDir() + "/data/processed/chat_history.html");
+        if (legacy.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QString html = QString::fromUtf8(legacy.readAll());
+            legacy.close();
+            if (!html.trimmed().isEmpty()) {
+                QString title = codebeat::dashboard::ChatStore::deriveTitleFromHtml(html);
+                if (title.isEmpty()) {
+                    title = QStringLiteral("Previous conversation");
+                }
+                const QString id = chatStore_.createConversation(title);
+                chatStore_.upsertHtml(id, html);
+                chatStore_.setActiveId(id);
+                chatStore_.save();
+            }
+        }
+    }
+    if (!chatStore_.activeId().isEmpty()) {
+        activeConversationId_ = chatStore_.activeId();
+    }
+}
+
+void MainWindow::refreshConversationsPanel() {
+    if (conversationsPanel_ == nullptr) {
+        return;
+    }
+    conversationsPanel_->setConversations(chatStore_.conversations(), activeConversationId_);
+}
+
+void MainWindow::startNewConversation() {
+    ensureChatStoreLoaded();
+    saveChat();
+    activeConversationId_ = chatStore_.createConversation(QStringLiteral("New Chat"));
+    chatStore_.setActiveId(activeConversationId_);
+    chatView_->clear();
+    chatView_->append("<span style='color: #ff6b9d; font-weight: bold;'>[⚡ NEW CHAT]</span>");
+    chatView_->append("<span style='color: #00ffff;'>New conversation started. What would you like to work on?</span>");
+    setHeroVisible(false);
+    if (navSidebar_ != nullptr) {
+        navSidebar_->setActiveItem(QStringLiteral("chat"));
+    }
+    workspaceTabBar_->setCurrentIndex(0);
+    saveChat();
+    if (input_ != nullptr) {
+        input_->setFocus();
+    }
+}
+
+void MainWindow::switchToConversation(const QString& id) {
+    if (id.isEmpty() || id == activeConversationId_) {
+        return;
+    }
+    ensureChatStoreLoaded();
+    saveChat();
+    activeConversationId_ = id;
+    chatStore_.setActiveId(id);
+    const auto* conv = chatStore_.find(id);
+    chatView_->setHtml(conv != nullptr ? conv->html : QString{});
+    setHeroVisible(false);
+    if (navSidebar_ != nullptr) {
+        navSidebar_->setActiveItem(QStringLiteral("chat"));
+    }
+    workspaceTabBar_->setCurrentIndex(0);
+    refreshConversationsPanel();
+    if (input_ != nullptr) {
+        input_->setFocus();
+    }
+}
+
+void MainWindow::deleteConversationById(const QString& id) {
+    ensureChatStoreLoaded();
+    const bool wasActive = (id == activeConversationId_);
+    chatStore_.removeConversation(id);
+    if (wasActive) {
+        const auto convs = chatStore_.conversations();
+        if (!convs.isEmpty()) {
+            activeConversationId_ = convs.first().id;
+            chatStore_.setActiveId(activeConversationId_);
+            const auto* conv = chatStore_.find(activeConversationId_);
+            chatView_->setHtml(conv != nullptr ? conv->html : QString{});
+        } else {
+            activeConversationId_ = chatStore_.createConversation(QStringLiteral("New Chat"));
+            chatStore_.setActiveId(activeConversationId_);
+            chatView_->clear();
+            chatView_->append("<p style='text-align: center; color: #8aa0b4; font-size: 13px; padding: 18px 20px;'>Ask me anything below, or tap 🎙 and say it out loud.</p>");
+        }
+    }
+    chatStore_.save();
+    refreshConversationsPanel();
+}
+
+void MainWindow::renameConversationById(const QString& id) {
+    ensureChatStoreLoaded();
+    const auto* conv = chatStore_.find(id);
+    if (conv == nullptr) {
+        return;
+    }
+    bool ok = false;
+    const QString title = QInputDialog::getText(this, QStringLiteral("Rename chat"),
+                                                QStringLiteral("Title:"), QLineEdit::Normal,
+                                                conv->title, &ok);
+    if (ok && !title.trimmed().isEmpty()) {
+        chatStore_.renameConversation(id, title.trimmed());
+        chatStore_.save();
+        refreshConversationsPanel();
+    }
+}
+
+void MainWindow::loadChat() {
+    if (chatView_ == nullptr) {
+        return;
+    }
+    ensureChatStoreLoaded();
+    if (activeConversationId_.isEmpty()) {
+        const auto convs = chatStore_.conversations();
+        activeConversationId_ = convs.isEmpty()
+                                     ? chatStore_.createConversation(QStringLiteral("New Chat"))
+                                     : convs.first().id;
+        chatStore_.setActiveId(activeConversationId_);
+    }
+    if (const auto* conv = chatStore_.find(activeConversationId_);
+        conv != nullptr && !conv->html.isEmpty()) {
+        chatView_->setHtml(conv->html);
+    }
+    refreshConversationsPanel();
 }
 
 void MainWindow::checkReminders() {

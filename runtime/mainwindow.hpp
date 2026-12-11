@@ -10,6 +10,7 @@
 #include <QList>
 #include <QTimer>
 
+#include "runtime/dashboard/chat_store.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/planner.hpp"
 #include "runtime/tools.hpp"
@@ -43,6 +44,7 @@ class NavSidebar;
 class BrainOrb;
 class HomeBackdrop;
 class DockBar;
+class ConversationsPanel;
 class RecentProjectsPanel;
 class CurrentTaskPanel;
 class MemoryCardPanel;
@@ -175,7 +177,13 @@ private:
     void loadReminders();
     void saveReminders() const;
     void loadChat();
-    void saveChat() const;
+    void saveChat();
+    void ensureChatStoreLoaded();
+    void refreshConversationsPanel();
+    void startNewConversation();
+    void switchToConversation(const QString& id);
+    void deleteConversationById(const QString& id);
+    void renameConversationById(const QString& id);
     void checkReminders();
     void appendVoiceAuditLog(const QString& command, const QString& outcome) const;
     void requestVoiceRoleBadgeRefresh();
@@ -350,6 +358,10 @@ private:
     QStringList heard_queue_{};
     QFutureWatcher<QString> ollama_watcher_{};
     QString pending_ollama_prompt_{};
+    codebeat::dashboard::ChatStore chatStore_;
+    QString activeConversationId_{};
+    bool chatStoreInitialized_{false};
+    ConversationsPanel* conversationsPanel_{nullptr};
     QString queued_ollama_prompt_{};
 
     codebeat::ai::ModelRouter model_router_{};
