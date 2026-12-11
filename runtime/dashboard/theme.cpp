@@ -101,7 +101,7 @@ QString navButtonStyle(bool active) {
     if (active) {
         return QString(
                    "QPushButton {"
-                   "  background-color: #0d2230;"
+                   "  background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #1d4ed8, stop:1 #0284c7);"
                    "  color: %1;"
                    "  border: 1px solid %2;"
                    "  border-radius: 8px;"

@@ -74,13 +74,13 @@ QPixmap renderBrainPixmap(int sizePx) {
     // Neon glow: draw the path multiple times with decreasing opacity and increasing width
     for (int i = 3; i > 0; --i) {
         const quint8 a = static_cast<quint8>(30 * i);
-        QPen glowL(QColor(leftColor.red(), leftColor.green(), leftColor.blue(), a), 2.6 / scale + i * 1.2);
+        QPen glowL(QColor(leftColor.red(), leftColor.green(), leftColor.blue(), a), (2.2 + i * 1.8) / scale);
         glowL.setJoinStyle(Qt::RoundJoin);
         p.setPen(glowL);
         p.drawPath(paths.left);
         p.drawPath(paths.leftFolds);
 
-        QPen glowR(QColor(rightColor.red(), rightColor.green(), rightColor.blue(), a), 2.6 / scale + i * 1.2);
+        QPen glowR(QColor(rightColor.red(), rightColor.green(), rightColor.blue(), a), (2.2 + i * 1.8) / scale);
         glowR.setJoinStyle(Qt::RoundJoin);
         p.setPen(glowR);
         p.drawPath(paths.right);

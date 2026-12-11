@@ -8,7 +8,7 @@
 #include "runtime/dashboard/brain_icon.hpp"
 
 BrainOrb::BrainOrb(QWidget* parent) : QWidget(parent) {
-    setFixedSize(212, 212);
+    setFixedSize(288, 288);
     timer_ = new QTimer(this);
     timer_->setInterval(50);
     QObject::connect(timer_, &QTimer::timeout, this, [this]() {
@@ -85,7 +85,7 @@ void BrainOrb::paintEvent(QPaintEvent* /*event*/) {
     // splash screen's hero).
     {
         const auto paths = codebeat::dashboard::brainicon::buildBrainPaths();
-        const qreal scale = s * 0.46;
+        const qreal scale = s * 0.40;
         p.save();
         p.translate(center.x(), center.y() - s * 0.035);
         p.scale(scale, scale);

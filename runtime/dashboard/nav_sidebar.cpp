@@ -59,7 +59,7 @@ NavSidebar::NavSidebar(QWidget* parent) : QWidget(parent) {
         btn->setFixedHeight(38);
         btn->setCursor(Qt::PointingHandCursor);
         btn->setIcon(navIcon(item.icon, QColor(kTextSecondary), 18));
-        btn->setIconSize(QSize(18, 18));
+        btn->setIconSize(QSize(20, 20));
         btn->setLayoutDirection(Qt::LeftToRight);
         btn->setText("  " + item.label + (item.badge.isEmpty() ? "" : QString("   ") + item.badge));
         btn->setStyleSheet(navButtonStyle(item.id == activeItem_));
@@ -86,12 +86,13 @@ NavSidebar::NavSidebar(QWidget* parent) : QWidget(parent) {
     auto* waveTile = new QLabel(voiceCard);
     waveTile->setFixedSize(44, 44);
     waveTile->setAlignment(Qt::AlignCenter);
-    waveTile->setPixmap(themedIcon("audio-input-microphone", QStyle::SP_MediaVolume).pixmap(22, 22));
+    waveTile->setText(QStringLiteral("♪"));
     waveTile->setStyleSheet(
-        QString("background-color: rgba(%1,%2,%3,42); border-radius: 12px; border: none;")
+        QString("background-color: rgba(%1,%2,%3,72); border-radius: 12px; border: none; color: %4; font-size: 20px; font-weight: 700;")
             .arg(QColor(kAccentPurple).red())
             .arg(QColor(kAccentPurple).green())
-            .arg(QColor(kAccentPurple).blue()));
+            .arg(QColor(kAccentPurple).blue())
+            .arg(kAccentPurple));
     voiceLayout->addWidget(waveTile, 0, Qt::AlignVCenter);
 
     auto* voiceTexts = new QWidget(voiceCard);
@@ -161,7 +162,7 @@ void NavSidebar::setActiveItem(const QString& id) {
         it.value()->setStyleSheet(navButtonStyle(active));
         if (navIcons_.contains(it.key())) {
             it.value()->setIcon(navIcon(navIcons_.value(it.key()),
-                                       QColor(active ? kAccentCyan : kTextSecondary), 18));
+                                       QColor(active ? QColor(255, 255, 255) : QColor(kTextSecondary)), 20));
         }
     }
 }

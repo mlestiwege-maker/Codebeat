@@ -45,14 +45,26 @@ QHBoxLayout* makePanelHeader(QWidget* panel, QVBoxLayout* panelLayout, const QSt
 QLabel* iconBadge(QWidget* parent, const QString& themeIcon, QStyle::StandardPixmap fallback,
                    const QColor& tint) {
     auto* icon = new QLabel(parent);
-    icon->setPixmap(themedIcon(themeIcon, fallback).pixmap(14, 14));
-    icon->setFixedSize(20, 20);
+    icon->setPixmap(themedIcon(themeIcon, fallback).pixmap(18, 18));
+    icon->setFixedSize(30, 30);
     icon->setAlignment(Qt::AlignCenter);
-    icon->setStyleSheet(QString("background-color: rgba(%1,%2,%3,35); border-radius: 12px; border: none;")
+    icon->setStyleSheet(QString("background-color: rgba(%1,%2,%3,35); border-radius: 9px; border: none;")
                              .arg(tint.red())
                              .arg(tint.green())
                              .arg(tint.blue()));
     return icon;
+}
+
+// Glass-card chrome shared by the mockup panels: translucent dark fill +
+// cyan-tinted border, addressed by a unique object name so child widgets
+// keep their own styles (a bare QWidget selector would hit every child).
+void applyGlassCard(QWidget* panel) {
+    const QString name = QStringLiteral("glassCard%1").arg(reinterpret_cast<quintptr>(panel));
+    panel->setObjectName(name);
+    panel->setAttribute(Qt::WA_StyledBackground, true);  // QWidget (not QFrame) needs this to paint stylesheet bg/border
+    panel->setStyleSheet(
+        QString("#%1 { background-color: rgba(9, 16, 30, 188); border: 1px solid rgba(56,189,248,62); border-radius: 14px; }")
+            .arg(name));
 }
 
 void clearLayout(QLayout* layout) {
@@ -76,7 +88,7 @@ QString workflowsStatePath() {
 }  // namespace
 
 QuickActionsPanel::QuickActionsPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(12, 10, 12, 10);
     layout->setSpacing(10);
@@ -154,7 +166,7 @@ const std::vector<WorkflowDef>& workflowDefs() {
 }  // namespace
 
 WorkflowsPanel::WorkflowsPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     loadState();
 
     auto* layout = new QVBoxLayout(this);
@@ -248,7 +260,7 @@ void WorkflowsPanel::saveState() const {
 }
 
 PluginsPanel::PluginsPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(12, 10, 12, 10);
     layout->setSpacing(8);
@@ -334,7 +346,7 @@ bool PluginsPanel::eventFilter(QObject* watched, QEvent* event) {
 }
 
 ModelsPanel::ModelsPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(12, 10, 12, 10);
     layout->setSpacing(8);
@@ -399,7 +411,7 @@ QString relativeAgo(const QDateTime& when) {
 }  // namespace
 
 RecentProjectsPanel::RecentProjectsPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(12, 10, 12, 10);
     layout->setSpacing(8);
@@ -488,7 +500,7 @@ void RecentProjectsPanel::refreshProjects() {
 }
 
 CurrentTaskPanel::CurrentTaskPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(12, 10, 12, 10);
     layout->setSpacing(8);
@@ -523,7 +535,7 @@ void CurrentTaskPanel::setCurrentTask(const QString& title, const QString& subti
 }
 
 MemoryCardPanel::MemoryCardPanel(QWidget* parent) : QWidget(parent) {
-    setStyleSheet(cardFrame(QColor(kBorder)));
+    applyGlassCard(this);
     setCursor(Qt::PointingHandCursor);
     setToolTip(QStringLiteral("Open Knowledge Base"));
     installEventFilter(this);

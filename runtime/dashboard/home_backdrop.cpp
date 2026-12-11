@@ -55,6 +55,27 @@ void paintScene(QPixmap& canvas) {
         p.drawEllipse(QPointF(sx, sy), sz, sz);
     }
 
+    // Dusk cloud bands: soft radial-gradient wisps catching sunset light.
+    for (int i = 0; i < 13; ++i) {
+        const qreal cx = hash01(i, 101) * w;
+        const qreal cy = horizon * (0.18 + hash01(i, 103) * 0.55);
+        const qreal rx = w * (0.10 + hash01(i, 107) * 0.20);
+        const bool dark = hash01(i, 109) > 0.55;
+        const int alpha = dark ? 52 : 20 + static_cast<int>(hash01(i, 113) * 22);
+        const QColor base = dark ? QColor(18, 12, 46, alpha) : QColor(205, 112, 172, alpha);
+        QRadialGradient cloudGrad(QPointF(cx, cy), rx);
+        cloudGrad.setColorAt(0.0, base);
+        cloudGrad.setColorAt(1.0, QColor(base.red(), base.green(), base.blue(), 0));
+        p.save();
+        p.translate(cx, cy);
+        p.scale(1.0, 0.16);
+        p.translate(-cx, -cy);
+        p.setBrush(cloudGrad);
+        p.setPen(Qt::NoPen);
+        p.drawEllipse(QPointF(cx, cy), rx, rx);
+        p.restore();
+    }
+
     // Planet top-right with a soft terminator fade.
     {
         const QPointF pc(w * 0.88, h * 0.15);
@@ -71,8 +92,8 @@ void paintScene(QPixmap& canvas) {
     // Sunset glow well at the horizon centre.
     {
         QRadialGradient glow(QPointF(w * 0.5, horizon), w * 0.30);
-        glow.setColorAt(0.0, QColor(255, 150, 110, 90));
-        glow.setColorAt(0.4, QColor(220, 90, 140, 46));
+        glow.setColorAt(0.0, QColor(255, 158, 96, 140));
+        glow.setColorAt(0.4, QColor(228, 96, 148, 72));
         glow.setColorAt(1.0, QColor(200, 80, 140, 0));
         p.setBrush(glow);
         p.fillRect(QRectF(0, horizon - h * 0.22, w, h * 0.22), glow);
@@ -85,8 +106,8 @@ void paintScene(QPixmap& canvas) {
         const int steps = 90;
         for (int i = 0; i <= steps; ++i) {
             const qreal x = w * static_cast<qreal>(i) / steps;
-            const qreal n = std::sin(i * 0.55 + seed) * 0.45 + std::sin(i * 1.7 + seed * 2.1) * 0.30 +
-                            std::sin(i * 0.21 + seed * 0.7) * 0.45 + hash01(i, seed) * 0.35;
+            const qreal n = std::sin(i * 0.55 + seed) * 0.45 + std::sin(i * 1.7 + seed * 2.1) * 0.16 +
+                            std::sin(i * 0.21 + seed * 0.7) * 0.45 + hash01(i, seed) * 0.05;
             const qreal y = baseY - (0.5 + 0.5 * n + 0.55) * amp * 0.5 - amp * 0.18 * std::sin(i * 3.1 + seed);
             path.lineTo(x, y);
         }
@@ -96,6 +117,27 @@ void paintScene(QPixmap& canvas) {
     };
     ridge(horizon - h * 0.05, h * 0.30, QColor(37, 18, 74, 215), 3);
     ridge(horizon - h * 0.02, h * 0.22, QColor(24, 12, 54, 230), 11);
+    {
+        // Sunset rim light along the mid ridge crest.
+        QPainterPath crest;
+        const int steps = 90;
+        for (int i = 0; i <= steps; ++i) {
+            const qreal x = w * static_cast<qreal>(i) / steps;
+            const qreal n = std::sin(i * 0.55 + 11) * 0.45 + std::sin(i * 1.7 + 23.1) * 0.16 +
+                            std::sin(i * 0.21 + 7.7) * 0.45 + hash01(i, 11) * 0.05;
+            const qreal baseY = horizon - h * 0.02;
+            const qreal y = baseY - (0.5 + 0.5 * n + 0.55) * h * 0.22 * 0.5 -
+                            h * 0.22 * 0.18 * std::sin(i * 3.1 + 11);
+            if (i == 0) {
+                crest.moveTo(x, y);
+            } else {
+                crest.lineTo(x, y);
+            }
+        }
+        p.setPen(QPen(QColor(214, 140, 255, 70), 1.4));
+        p.setBrush(Qt::NoBrush);
+        p.drawPath(crest);
+    }
     ridge(horizon, h * 0.13, QColor(10, 8, 32, 242), 23);
 
     // --- Futuristic city along the horizon (centre band) ---
@@ -105,7 +147,7 @@ void paintScene(QPixmap& canvas) {
         int i = 0;
         while (x < w * 0.84) {
             const qreal bw = 8 + hash01(i, 31) * 20;
-            const qreal bh = h * (0.05 + hash01(i, 37) * 0.15);
+            const qreal bh = h * (0.05 + hash01(i, 37) * 0.20);
             const QRectF tower(x, horizon - bh, bw, bh);
             p.setBrush(QColor(5, 8, 22, 245));
             p.drawRect(tower);
@@ -119,7 +161,7 @@ void paintScene(QPixmap& canvas) {
             // Lit windows.
             const int rows = qMax(1, static_cast<int>(bh / 11));
             for (int rI = 0; rI < rows; ++rI) {
-                if (hash01(i * 31 + rI, 53) < 0.45) {
+                if (hash01(i * 31 + rI, 53) < 0.30) {
                     continue;
                 }
                 const bool cyan = hash01(i * 17 + rI, 59) > 0.35;
@@ -142,12 +184,12 @@ void paintScene(QPixmap& canvas) {
         p.fillRect(QRectF(w * 0.34, horizon, w * 0.32, h - horizon), pool);
 
         p.setPen(Qt::NoPen);
-        for (int i = 0; i < 70; ++i) {
+        for (int i = 0; i < 115; ++i) {
             const qreal y = horizon + 2 + hash01(i, 71) * (h - horizon - 6);
             const qreal cx = w * (0.2 + hash01(i, 73) * 0.6);
             const qreal len = 6 + hash01(i, 79) * 34;
             const bool cyan = hash01(i, 83) > 0.4;
-            const int a = 40 + static_cast<int>(hash01(i, 89) * 110);
+            const int a = 60 + static_cast<int>(hash01(i, 89) * 140);
             p.setBrush(cyan ? QColor(0, 200, 255, a) : QColor(255, 150, 110, a));
             p.drawRoundedRect(QRectF(cx - len / 2, y, len, 1.6), 0.8, 0.8);
         }

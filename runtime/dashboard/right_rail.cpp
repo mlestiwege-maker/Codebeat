@@ -12,6 +12,7 @@
 #include <QToolButton>
 #include <algorithm>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QStyle>
 #include <QVBoxLayout>
 #include <vector>
@@ -267,51 +268,9 @@ scroll_ = scroll;
         layout->addWidget(panel);
     }
 
-    // Tasks (real reminders)
-    {
-        auto* panel = makePanel(content);
-        panel->setStyleSheet(cardFrame(QColor(kAccentOrange)));
-        auto* col = new QVBoxLayout(panel);
-        col->setContentsMargins(12, 10, 12, 10);
-        col->setSpacing(8);
-        auto* header = new QHBoxLayout();
-        addHeaderTitle(header, panel, "Tasks");
-        col->addLayout(header);
-        tasksLayout_ = new QVBoxLayout();
-        tasksLayout_->setSpacing(8);
-        col->addLayout(tasksLayout_);
-        addEmptyState(tasksLayout_, panel, "No reminders yet — try \"remind me to take a break in 10 minutes\".");
-        layout->addWidget(panel);
-    }
-
-    // Memory (real learned facts)
-    {
-        auto* panel = makePanel(content);
-        panel->setStyleSheet(cardFrame(QColor(kAccentGreen)));
-        auto* col = new QVBoxLayout(panel);
-        col->setContentsMargins(12, 10, 12, 10);
-        col->setSpacing(8);
-        auto* header = new QHBoxLayout();
-        addHeaderTitle(header, panel, "Memory");
-        header->addStretch();
-        auto* addLink = new QLabel("Add Memory ›", panel);
-        addLink->setStyleSheet(panelLinkLabel());
-        addLink->setCursor(Qt::PointingHandCursor);
-        header->addWidget(addLink);
-        col->addLayout(header);
-        memoryLayout_ = new QVBoxLayout();
-        memoryLayout_->setSpacing(8);
-        col->addLayout(memoryLayout_);
-        addEmptyState(memoryLayout_, panel, "Nothing learned yet — try \"learn: <fact>\" in Chat.");
-        layout->addWidget(panel);
-
-        addMemoryLink_ = addLink;
-        addLink->installEventFilter(this);
-        memoryPanel_ = panel;
-    }
-
     layout->addStretch();
     scroll->setWidget(content);
+    scroll->verticalScrollBar()->setValue(0);
 }
 
 void RightRail::scrollToMemory() {
@@ -502,6 +461,9 @@ void RightRail::refreshRunningApps() {
 }
 
 void RightRail::setTasks(const QStringList& taskLines) {
+    if (tasksLayout_ == nullptr) {
+        return;  // panel removed in mockup layout; reminders still surface via notifications/chat
+    }
     clearLayout(tasksLayout_);
     if (taskLines.isEmpty()) {
         addEmptyState(tasksLayout_, this, "No reminders yet — try \"remind me to take a break in 10 minutes\".");
@@ -530,6 +492,9 @@ void RightRail::setTasks(const QStringList& taskLines) {
 }
 
 void RightRail::setMemoryFacts(const QStringList& facts) {
+    if (memoryLayout_ == nullptr) {
+        return;  // panel removed in mockup layout; facts surface via Knowledge Base (chat)
+    }
     clearLayout(memoryLayout_);
     if (facts.isEmpty()) {
         addEmptyState(memoryLayout_, this, "Nothing learned yet — try \"learn: <fact>\" in Chat.");
@@ -554,12 +519,20 @@ void RightRail::setNotifications(const QStringList& items) {
         addEmptyState(notificationsLayout_, this, "No recent activity yet.");
         return;
     }
-    for (const auto& item : items) {
+    int shown = 0;
+    for (const auto& rawItem : items) {
+        if (shown++ >= 4) {
+            break;
+        }
+        if (rawItem.contains(QStringLiteral("\"event\""))) {
+            continue;  // raw voice-server JSON never belongs in the UI
+        }
+        const QString item = QStringLiteral("%1").arg(rawItem).replace('\n', ' ');
         auto* row = new QHBoxLayout();
         row->setSpacing(8);
         row->addWidget(
             iconBadge(this, "audio-input-microphone", QStyle::SP_MediaVolume, QColor(kAccentBlue)));
-        auto* label = new QLabel(item, this);
+        auto* label = new QLabel(item.size() > 88 ? item.left(85) + QStringLiteral("…") : item, this);
         label->setWordWrap(true);
         label->setStyleSheet(
             QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none;").arg(kTextPrimary));

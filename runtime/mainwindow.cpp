@@ -2565,7 +2565,22 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
         return;
     }
 
-    const auto heard = QString::fromUtf8(proc->readAllStandardOutput()).trimmed();
+    QString heard;
+    {
+        const auto out = QString::fromUtf8(proc->readAllStandardOutput());
+        for (const auto& line : out.split('\n', Qt::SkipEmptyParts)) {
+            const auto trimmed = line.trimmed();
+            QJsonParseError parseErr;
+            const auto doc = QJsonDocument::fromJson(trimmed.toUtf8(), &parseErr);
+            if (parseErr.error == QJsonParseError::NoError && doc.isObject()) {
+                if (doc.object().value(QStringLiteral("event")).toString() == QStringLiteral("transcript")) {
+                    heard = doc.object().value(QStringLiteral("text")).toString().trimmed();
+                }
+            } else if (heard.isEmpty()) {
+                heard = trimmed;
+            }
+        }
+    }
     proc->deleteLater();
     pauseVoiceServer(false);
     playListenBeep(660);
@@ -4925,8 +4940,26 @@ void MainWindow::buildDashboardUi() {
                                   .arg(kTextPrimary));
         quoteRow->addWidget(quoteIcon, 0, Qt::AlignTop);
         quoteRow->addWidget(quoteText, 1);
-        quoteLayout->addWidget(heroClockLabel_);
-        quoteLayout->addWidget(dateLabel);
+        {
+            auto* timeRow = new QHBoxLayout();
+            timeRow->setSpacing(10);
+            auto* clockTile = new QLabel(QStringLiteral("◷"), quoteCard);
+            clockTile->setFixedSize(36, 36);
+            clockTile->setAlignment(Qt::AlignCenter);
+            clockTile->setStyleSheet(
+                QString("background-color: rgba(56,189,248,36); border: 1px solid rgba(56,189,248,90); border-radius: 18px; color: %1; font-size: 19px;")
+                    .arg(kAccentCyan));
+            auto* timeBox = new QWidget(quoteCard);
+            timeBox->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+            auto* timeBoxLayout = new QVBoxLayout(timeBox);
+            timeBoxLayout->setContentsMargins(0, 0, 0, 0);
+            timeBoxLayout->setSpacing(0);
+            timeBoxLayout->addWidget(heroClockLabel_);
+            timeBoxLayout->addWidget(dateLabel);
+            timeRow->addWidget(clockTile, 0, Qt::AlignVCenter);
+            timeRow->addWidget(timeBox, 1);
+            quoteLayout->addLayout(timeRow);
+        }
         quoteLayout->addSpacing(4);
         quoteLayout->addLayout(quoteRow);
         heroTopRow->addWidget(quoteCard, 1, Qt::AlignTop);
@@ -4970,9 +5003,22 @@ void MainWindow::buildDashboardUi() {
             auto* rowLayout = new QHBoxLayout(row);
             rowLayout->setContentsMargins(4, 1, 4, 1);
             rowLayout->setSpacing(8);
-            auto* dot = new QLabel(entry.available ? "●" : "○", row);
-            dot->setStyleSheet(QString("color: %1; font-size: 11px; border: none; background: transparent;")
-                                   .arg(entry.available ? kAccentGreen : kTextMuted));
+            auto* dot = new QLabel(row);
+            {
+                QString glyph = QStringLiteral("●");
+                QColor tint(kAccentCyan);
+                if (entry.label.contains(QStringLiteral("Coding"))) { glyph = QStringLiteral("</>"); tint = QColor(kAccentCyan); }
+                else if (entry.label.contains(QStringLiteral("Chat"))) { glyph = QStringLiteral("💬"); tint = QColor(kAccentPurple); }
+                else if (entry.label.contains(QStringLiteral("Reasoning"))) { glyph = QStringLiteral("🧠"); tint = QColor(kAccentGreen); }
+                else if (entry.label.contains(QStringLiteral("Fast"))) { glyph = QStringLiteral("⚡"); tint = QColor(kAccentOrange); }
+                dot->setText(entry.available ? glyph : QStringLiteral("○"));
+                dot->setFixedSize(28, 28);
+                dot->setAlignment(Qt::AlignCenter);
+                dot->setStyleSheet(
+                    QString("background-color: rgba(%1,%2,%3,42); border: 1px solid rgba(%1,%2,%3,95); border-radius: 8px; color: %4; font-size: 11px; font-weight: 700;")
+                        .arg(tint.red()).arg(tint.green()).arg(tint.blue())
+                        .arg(entry.available ? tint.name() : QString(kTextMuted)));
+            }
             auto* textBox = new QWidget(row);
             textBox->setStyleSheet("background: transparent; border: none;");
             auto* textLayout = new QVBoxLayout(textBox);
@@ -5059,9 +5105,9 @@ void MainWindow::buildDashboardUi() {
         // switches to the Chat view; the mic button captures voice.
         auto* heroPrompt = new QLineEdit(heroFrame_);
         heroPrompt->setPlaceholderText(QStringLiteral("Ask me anything..."));
-        heroPrompt->setFixedHeight(52);
-        heroPrompt->setMinimumWidth(520);
-        heroPrompt->setMaximumWidth(680);
+        heroPrompt->setFixedHeight(56);
+        heroPrompt->setMinimumWidth(620);
+        heroPrompt->setMaximumWidth(840);
         heroPrompt->setTextMargins(38, 0, 54, 0);
         heroPrompt->setStyleSheet(
             "QLineEdit { background-color: rgba(6, 14, 28, 215); border: 1.5px solid #00d8ff; border-radius: 26px; padding: 4px 8px;"
@@ -5094,7 +5140,7 @@ void MainWindow::buildDashboardUi() {
             setHeroVisible(false);
             onSend();
         });
-        heroCenterCol->addWidget(heroPrompt, 0, Qt::AlignHCenter);
+        // Added to heroLayout after the chips row (mockup order).
 
 
         heroLayout->addWidget(heroCore, 0, Qt::AlignHCenter);
@@ -5130,10 +5176,10 @@ void MainWindow::buildDashboardUi() {
         auto makeChip = [&](const QString& text, const QString& command) {
             auto* btn = new QPushButton(text, heroFrame_);
             btn->setCursor(Qt::PointingHandCursor);
-            btn->setMinimumHeight(38);
-            btn->setMinimumWidth(118);
+            btn->setMinimumHeight(42);
+            btn->setMinimumWidth(128);
             btn->setStyleSheet(
-                "QPushButton { background-color: rgba(8, 18, 36, 205); color: #cfe8ff; border: 1px solid rgba(56,189,248,90); border-radius: 19px; padding: 6px 16px; font-family: 'Segoe UI'; font-size: 12px; font-weight: 600; }"
+                "QPushButton { background-color: rgba(8, 24, 46, 215); color: #d9f1ff; border: 1px solid rgba(56,189,248,150); border-radius: 21px; padding: 6px 18px; font-family: 'Segoe UI'; font-size: 12px; font-weight: 600; }"
                 "QPushButton:hover { border-color: #38bdf8; color: #ffffff; background-color: rgba(14, 42, 72, 220); }");
             QObject::connect(btn, &QPushButton::clicked, this, [this, command]() {
                 if (command == QStringLiteral("__search__")) {
@@ -5159,6 +5205,7 @@ void MainWindow::buildDashboardUi() {
         makeChip(QStringLiteral("📦  Open App"), QStringLiteral("__openapp__"));
         makeChip(QStringLiteral("⚙️  System"), QStringLiteral("__system__"));
         heroLayout->addLayout(heroActions);
+        heroLayout->addWidget(heroPrompt, 0, Qt::AlignHCenter);
 
 
         // The hero lives inside a scroll area: on a short window it keeps its
@@ -5572,7 +5619,8 @@ auto* inputSection = new QFrame(chatFrame);
                           runQuickAction("open project file " + path);
                       });
     QObject::connect(memoryCardPanel_, &MemoryCardPanel::memoryCardClicked, this, [this]() {
-        rightRail_->scrollToMemory();
+        setHeroVisible(false);
+        runQuickAction("what do you know about me");
     });
 
     // Hiding the panels frees their whole height for the workspace, which is
@@ -5682,7 +5730,8 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         }
         if (id == QStringLiteral("knowledge")) {
             workspaceTabBar_->setCurrentIndex(0);
-            rightRail_->scrollToMemory();
+            setHeroVisible(false);
+            runQuickAction("what do you know about me");
             return;
         }
         static const QMap<QString, int> tabForNav = {

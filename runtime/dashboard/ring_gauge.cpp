@@ -6,7 +6,7 @@
 #include <algorithm>
 
 RingGauge::RingGauge(QWidget* parent) : QWidget(parent) {
-    setFixedSize(84, 84);
+    setFixedSize(76, 76);
 }
 
 void RingGauge::setPercent(double percent) {
