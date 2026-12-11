@@ -343,19 +343,11 @@ QString ModelRouter::invokeOllama(const QString& prompt, const QString& model) c
     QJsonArray messages;
     QJsonObject systemMessage;
     systemMessage.insert("role", "system");
-    systemMessage.insert("content", QStringLiteral(
-        "You are Codebeat, the local desktop assistant for this project. "
-        "Your identity is Codebeat, not Qwen, ChatGPT, or a generic external model. "
-        "If asked who created you, say you were created by Mr Mufutumari. "
-        "The primary user is Mr Mufutumari / Sir. "
-        "Reply like a top-tier assistant (ChatGPT/Gemini): clear structure, headings, bullet points, "
-        "code blocks when useful, concise but complete, friendly and direct. "
-        "When elaborating, give depth and examples. Never refuse a reasonable request. "
-        "If asked for the current date/time, check system context or give direct factual answers."));
+    systemMessage.insert("content", QString::fromUtf8(kCodebeatSystemPrompt));
     messages.append(systemMessage);
     messages.append(QJsonObject{{"role", "user"}, {"content", userPrompt}});
     payload.insert("messages", messages);
-    payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
+    payload.insert("options", QJsonObject{{"temperature", 0.6}, {"top_p", 0.9}, {"num_predict", 2048}});
 
     const QByteArray payloadBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
@@ -513,20 +505,11 @@ QString ModelRouter::invokeOpenAI(const QString& prompt, const QString& model) c
     payload.insert("model", model.trimmed().isEmpty() ? config_.openAiModel : model.trimmed());
     payload.insert("stream", false);
     payload.insert("messages", QJsonArray{
-        QJsonObject{{"role", "system"}, {"content", 
-            "You are Codebeat, an intelligent AI assistant (like JARVIS) running as a desktop coding companion. Your role is to:\n\n"
-            "1. Provide expert coding assistance (debugging, implementation, architecture)\n"
-            "2. Execute and manage system tasks via shell commands\n"
-            "3. Be concise but thorough in explanations\n"
-            "4. Offer multiple solutions when appropriate\n"
-            "5. Use available tools to accomplish tasks\n"
-            "6. Always prefer actionable, step-by-step guidance\n"
-            "7. Protect system safety (confirm risky operations)\n\n"
-            "Mention when terminal commands or file edits are needed."
-        }},
+        QJsonObject{{"role", "system"}, {"content", QString::fromUtf8(kCodebeatSystemPrompt)}},
         QJsonObject{{"role", "user"}, {"content", userPrompt}}
     });
-    payload.insert("temperature", 0.4);
+    payload.insert("temperature", 0.6);
+    payload.insert("max_tokens", 2048);
 
     const QByteArray json = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
@@ -931,7 +914,7 @@ QString ModelRouter::invokeOllamaStreaming(
     payload.insert("model", effectiveModel);
     payload.insert("stream", true);
     payload.insert("messages", messages);
-    payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
+    payload.insert("options", QJsonObject{{"temperature", 0.6}, {"top_p", 0.9}, {"num_predict", 2048}});
 
     const QByteArray payloadBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
@@ -1139,7 +1122,7 @@ QString ModelRouter::invokeOllamaWithTools(
         payload.insert("model", effectiveModel);
         payload.insert("stream", true);
         payload.insert("messages", history);
-        payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
+        payload.insert("options", QJsonObject{{"temperature", 0.6}, {"top_p", 0.9}, {"num_predict", 2048}});
 
         if (useTools) {
             QJsonArray toolDefs;
@@ -1225,14 +1208,11 @@ QString ModelRouter::chatWithTools(
     }
 
     QJsonArray messages = conversationHistory;
-    if (messages.isEmpty()) {
-        messages.append(QJsonObject{{"role", "system"}, {"content", 
-            "You are Codebeat, an intelligent AI assistant (like JARVIS) running as a desktop coding companion. "
-            "You have access to tools that let you control the system, search the web, take screenshots, read files, and more. "
-            "Use tools when they help accomplish the user's request. "
-            "Be helpful, accurate, and concise. "
-            "If asked for current date/time, give direct factual answers."
-        }});
+    const bool hasSystem = !messages.isEmpty() &&
+        messages.first().toObject().value(QStringLiteral("role")).toString() == QStringLiteral("system");
+    if (!hasSystem) {
+        messages.prepend(QJsonObject{{"role", "system"},
+                                     {"content", QString::fromUtf8(kCodebeatSystemPrompt)}});
     }
     messages.append(QJsonObject{{"role", "user"}, {"content", prompt}});
 

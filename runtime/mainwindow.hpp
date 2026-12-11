@@ -24,10 +24,14 @@
 QT_BEGIN_NAMESPACE
 class QTextEdit;
 class QLayout;
+class QVBoxLayout;
+class QHBoxLayout;
 class QScrollArea;
 class QLineEdit;
 class QTextEdit;
 class QLayout;
+class QVBoxLayout;
+class QHBoxLayout;
 class QScrollArea;
 class QPushButton;
 class QProcess;
@@ -263,6 +267,8 @@ private:
     QLabel* aiSystemStatusValue_{nullptr};
     QFrame* heroFrame_{nullptr};
     QLayout* chatSearchRow_{nullptr};
+    QVBoxLayout* chatLayout_{nullptr};
+    QHBoxLayout* chatSplitLayout_{nullptr};
     QFrame* chatFrame_{nullptr};
     QFrame* inputSection_{nullptr};
     QScrollArea* heroScroll_{nullptr};

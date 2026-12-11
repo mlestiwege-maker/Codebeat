@@ -8,7 +8,7 @@
 #include "runtime/dashboard/brain_icon.hpp"
 
 BrainOrb::BrainOrb(QWidget* parent) : QWidget(parent) {
-    setFixedSize(288, 288);
+    setFixedSize(236, 236);
     timer_ = new QTimer(this);
     timer_->setInterval(50);
     QObject::connect(timer_, &QTimer::timeout, this, [this]() {

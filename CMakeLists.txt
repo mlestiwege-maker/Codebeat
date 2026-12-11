@@ -87,6 +87,8 @@ if(CODEBEAT_BUILD_GUI)
             runtime/dashboard/chat_store.cpp
             runtime/dashboard/conversations_panel.hpp
             runtime/dashboard/conversations_panel.cpp
+            runtime/dashboard/markdown_html.hpp
+            runtime/dashboard/markdown_html.cpp
         )
         target_link_libraries(codebeat_gui PRIVATE Qt6::Widgets Qt6::Concurrent codebeat_core)
         target_compile_definitions(codebeat_gui PRIVATE CODEBEAT_HAS_QT=1)

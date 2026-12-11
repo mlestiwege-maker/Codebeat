@@ -5,6 +5,8 @@
 #include <QLineEdit>
 #include <QIcon>
 #include <QPushButton>
+#include <QTextBlock>
+#include <QTextDocument>
 #include <QTextEdit>
 #include <QKeyEvent>
 #include <QVBoxLayout>
@@ -66,6 +68,7 @@
 #include "runtime/dashboard/brain_orb.hpp"
 #include "runtime/dashboard/home_backdrop.hpp"
 #include "runtime/dashboard/conversations_panel.hpp"
+#include "runtime/dashboard/markdown_html.hpp"
 #include "runtime/dashboard/dock_bar.hpp"
 
 #include <pwd.h>
@@ -135,6 +138,28 @@ bool MainWindow::containsShellMetacharacters(const QString& cmd) {
     return dangerous.match(cmd).hasMatch();
 }
 
+namespace {
+
+// Short refusal-shaped replies from small local models on benign prompts
+// ("Assembly language" -> "I can't assist with that") trigger one retry
+// with an explicit educational framing. Length-capped so genuine long
+// answers that merely contain "I cannot" mid-text are never retried.
+bool looksLikeRefusalText(const QString& text) {
+    const QString t = text.trimmed().toLower();
+    if (t.isEmpty() || t.size() > 500) {
+        return false;
+    }
+    return t.startsWith(QStringLiteral("i'm sorry")) || t.startsWith(QStringLiteral("i am sorry")) ||
+           t.startsWith(QStringLiteral("i cannot")) || t.startsWith(QStringLiteral("i can't")) ||
+           t.startsWith(QStringLiteral("i cant")) || t.startsWith(QStringLiteral("i am unable")) ||
+           t.startsWith(QStringLiteral("i'm unable")) || t.startsWith(QStringLiteral("as an ai")) ||
+           t.contains(QStringLiteral("can't assist")) || t.contains(QStringLiteral("cannot assist")) ||
+           t.contains(QStringLiteral("cant assist")) || t.contains(QStringLiteral("unable to assist")) ||
+           t.contains(QStringLiteral("unable to help"));
+}
+
+}  // namespace
+
 QString MainWindow::ollamaChatWithTools(const QString& prompt) {
     if (!ollama_enabled_) {
         return {};
@@ -158,8 +183,11 @@ QString MainWindow::ollamaChatWithTools(const QString& prompt) {
         }
     }, Qt::QueuedConnection);
 
-    const auto result = model_router_.chatWithTools(
-        prompt,
+    const QString effectivePrompt = concise_mode_
+        ? prompt + QStringLiteral("\n\nPlease answer very concisely: at most 2-3 short sentences, no lists or examples.")
+        : prompt;
+    auto result = model_router_.chatWithTools(
+        effectivePrompt,
         conversation_history_,
         tools,
         [this](const QString& token) {
@@ -182,6 +210,19 @@ QString MainWindow::ollamaChatWithTools(const QString& prompt) {
             return handleToolCall(call.name, call.arguments);
         }
     );
+
+    if (looksLikeRefusalText(result)) {
+        const QString retryPrompt =
+            QStringLiteral("This is a benign educational topic. Explain it helpfully, clearly and in detail:\n\n") + prompt;
+        const QString retry = model_router_.chatWithTools(
+            retryPrompt, conversation_history_, tools, codebeat::ai::ModelRouter::TokenCallback{},
+            [this](const codebeat::ai::ModelRouter::ToolCall& call) -> QString {
+                return handleToolCall(call.name, call.arguments);
+            });
+        if (!retry.isEmpty() && !looksLikeRefusalText(retry)) {
+            result = retry;
+        }
+    }
 
     streaming_in_progress_ = false;
     fullResponse = result;
@@ -539,7 +580,7 @@ QString MainWindow::takeScreenshotAndAnalyze(const QString& question) const {
     payload.insert("prompt", question.isEmpty() ? "Describe what you see in this screenshot." : question);
     payload.insert("images", QJsonArray{shotPath});
     payload.insert("stream", false);
-    payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
+    payload.insert("options", QJsonObject{{"temperature", 0.6}, {"top_p", 0.9}, {"num_predict", 2048}});
 
     const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
@@ -2123,6 +2164,9 @@ void MainWindow::speakText(const QString& text) {
     speakable.replace(QRegularExpression("<[^>]+>"), " ");
     speakable.replace(QRegularExpression("```[\\s\\S]*?```"), " ");
     speakable.replace('`', " ");
+    speakable.replace(QStringLiteral("**"), QString());
+    speakable.replace(QStringLiteral("__"), QString());
+    speakable.replace(QRegularExpression(QStringLiteral("^#{1,6}\\s+"), QRegularExpression::MultilineOption), QString());
     speakable.replace(QRegularExpression("https?://\\S+"), " link ");
     speakable.replace("C++", "C plus plus", Qt::CaseInsensitive);
     speakable.replace("Qt", "Q T", Qt::CaseInsensitive);
@@ -3239,6 +3283,12 @@ void MainWindow::drainStandbyQueue() {
 }
 
 void MainWindow::setHeroVisible(bool visible) {
+    // Stretch follows visibility: a hidden-but-present layout container
+    // would otherwise absorb its share and starve the scroll viewport.
+    if (chatLayout_ != nullptr && heroScroll_ != nullptr && chatSplitLayout_ != nullptr) {
+        chatLayout_->setStretchFactor(heroScroll_, visible ? 1 : 0);
+        chatLayout_->setStretchFactor(chatSplitLayout_, visible ? 0 : 1);
+    }
     if (heroFrame_ != nullptr) {
         heroFrame_->setVisible(visible);
     }
@@ -3370,17 +3420,10 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
     payload.insert("stream", false);
 
     QJsonArray messages;
-    messages.append(QJsonObject{{"role", "system"}, {"content",
-        "You are Codebeat, a local desktop coding assistant. "
-        "Your identity is Codebeat, not a generic external model. "
-        "If asked who created you, say you were created by Mr Mufutumari. "
-        "The primary user is Mr Mufutumari / Sir. "
-        "Be helpful, practical, and concise. "
-        "Mention terminal commands or file edits when needed."
-    }});
+    messages.append(QJsonObject{{"role", "system"}, {"content", QString::fromUtf8(codebeat::ai::kCodebeatSystemPrompt)}});
     messages.append(QJsonObject{{"role", "user"}, {"content", userPrompt}});
     payload.insert("messages", messages);
-    payload.insert("options", QJsonObject{{"temperature", 0.4}, {"top_p", 0.9}});
+    payload.insert("options", QJsonObject{{"temperature", 0.6}, {"top_p", 0.9}, {"num_predict", 2048}});
 
     const QByteArray json = QJsonDocument(payload).toJson(QJsonDocument::Compact);
 
@@ -3435,8 +3478,17 @@ QString MainWindow::ollamaReply(const QString& prompt) const {
         return {};
     }
 
-    if (content.size() > 1600) {
-        content = content.left(1597).trimmed() + "...";
+    if (content.size() > 12000) {
+        content = content.left(11997).trimmed() + "...";
+    }
+
+    if (looksLikeRefusalText(content) &&
+        !userPrompt.startsWith(QStringLiteral("This is a benign educational topic"))) {
+        const QString retry = ollamaReply(
+            QStringLiteral("This is a benign educational topic. Explain it helpfully, clearly and in detail:\n\n") + userPrompt);
+        if (!retry.isEmpty() && !looksLikeRefusalText(retry)) {
+            return retry;
+        }
     }
 
     return content;
@@ -4996,6 +5048,7 @@ void MainWindow::buildDashboardUi() {
         auto* chatPage = new QWidget(workspaceStack_);
         chatPage->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
         auto* chatLayout = new QVBoxLayout(chatPage);
+        chatLayout_ = chatLayout;
         chatLayout->setContentsMargins(0, 0, 0, 0);
         chatLayout->setSpacing(8);
 
@@ -5144,7 +5197,7 @@ void MainWindow::buildDashboardUi() {
         heroCore->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
         auto* heroCenterCol = new QVBoxLayout(heroCore);
         heroCenterCol->setContentsMargins(8, 2, 8, 2);
-        heroCenterCol->setSpacing(4);
+        heroCenterCol->setSpacing(3);
         heroCenterCol->setAlignment(Qt::AlignHCenter);
 
         // Centrepiece orb (mockup): rotating neon rings + brain mark.
@@ -5315,12 +5368,12 @@ void MainWindow::buildDashboardUi() {
         heroScroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         heroScroll_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
         heroScroll_->setMinimumHeight(150);
-        heroScroll_->setMaximumHeight(680);
+        heroScroll_->setMaximumHeight(780);
         heroScroll_->setStyleSheet(
             "QScrollArea { background: transparent; border: none; }"
             "QScrollArea > QWidget > QWidget { background: transparent; }");
         heroScroll_->setWidget(heroFrame_);
-        chatLayout->addWidget(heroScroll_, 2);
+        chatLayout->addWidget(heroScroll_, 1);
 
         auto* chatSplitLayout = new QHBoxLayout();
         chatSplitLayout->setSpacing(10);
@@ -5341,6 +5394,7 @@ void MainWindow::buildDashboardUi() {
         chatMainLayout->setContentsMargins(0, 0, 0, 0);
         chatMainLayout->setSpacing(8);
         chatSplitLayout->addWidget(chatMainCol, 1);
+        chatSplitLayout_ = chatSplitLayout;
         chatLayout->addLayout(chatSplitLayout, 1);
 
         auto* searchRow = new QHBoxLayout();
@@ -5652,7 +5706,8 @@ auto* inputSection = new QFrame(chatFrame);
                                                chatView_->append(summary.isEmpty()
                                                                       ? "Codebeat: (enable Ollama with CODEBEAT_OLLAMA_ENABLED=1 to "
                                                                         "summarize pages)"
-                                                                      : summary.toHtmlEscaped());
+                                                                      : QStringLiteral("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> ") +
+                                                                            codebeat::dashboard::markdown::toHtml(summary));
                                                watcher->deleteLater();
                                            });
                           watcher->setFuture(QtConcurrent::run([this, prompt]() { return ollamaReply(prompt); }));
@@ -6349,9 +6404,35 @@ void MainWindow::onOllamaReplyReady() {
     }
 
     if (chatView_ != nullptr) {
-        if (!assistant_reply_rendered_) {
-            chatView_->append(QString("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> %1")
-                                 .arg(response.toHtmlEscaped()));
+        const QString prefix = QStringLiteral("<span style='color: #ff7ab8; font-weight: bold;'>Codebeat:</span> ");
+        const QString rendered = prefix + codebeat::dashboard::markdown::toHtml(response);
+        bool replaced = false;
+        if (assistant_reply_rendered_) {
+            // The reply was streamed as plain text after a "Replying…"
+            // marker — swap that whole tail segment for the rendered
+            // Markdown final answer instead of appending a duplicate.
+            QTextDocument* doc = chatView_->document();
+            QTextCursor probe(doc);
+            QTextCursor last;
+            while (true) {
+                QTextCursor found = doc->find(QStringLiteral("Replying…"), probe);
+                if (found.isNull()) {
+                    break;
+                }
+                last = found;
+                probe.setPosition(found.position() + found.selectedText().size());
+            }
+            if (!last.isNull()) {
+                QTextCursor sel(last.block());
+                sel.setPosition(last.block().position());
+                sel.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
+                sel.removeSelectedText();
+                sel.insertHtml(rendered);
+                replaced = true;
+            }
+        }
+        if (!replaced) {
+            chatView_->append(rendered);
         }
     }
     assistant_reply_rendered_ = false;
