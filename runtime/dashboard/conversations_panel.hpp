@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <QMap>
 #include <QString>
 #include <QWidget>
 
@@ -27,6 +28,7 @@ public:
 signals:
     void conversationSelected(const QString& id);
     void conversationDeleted(const QString& id);
+    void exportRequested(const QString& id);
     void renameRequested(const QString& id);
     void newChatRequested();
 
@@ -38,6 +40,8 @@ private:
 
     QList<codebeat::dashboard::Conversation> items_;
     QString activeId_;
+    QMap<QString, QString> plainCache_;
+    QMap<QString, QString> plainCacheAt_;
     QLineEdit* searchInput_{nullptr};
     QVBoxLayout* listLayout_{nullptr};
 };

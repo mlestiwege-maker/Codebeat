@@ -11,6 +11,7 @@
 #include <QTimer>
 
 #include "runtime/dashboard/chat_store.hpp"
+#include "runtime/dashboard/system_stats.hpp"
 #include "runtime/memory.hpp"
 #include "runtime/planner.hpp"
 #include "runtime/tools.hpp"
@@ -188,6 +189,12 @@ private:
     void switchToConversation(const QString& id);
     void deleteConversationById(const QString& id);
     void renameConversationById(const QString& id);
+    void exportConversationById(const QString& id);
+    QString morningBriefingText();
+    void refreshBatteryCacheAsync();
+    void maybeContinueVoiceConversation();
+    void persistEnvValue(const QString& key, const QString& value);
+    void refreshSettingsPickers();
     void checkReminders();
     void appendVoiceAuditLog(const QString& command, const QString& outcome) const;
     void requestVoiceRoleBadgeRefresh();
@@ -368,6 +375,15 @@ private:
     QString activeConversationId_{};
     bool chatStoreInitialized_{false};
     ConversationsPanel* conversationsPanel_{nullptr};
+    QWidget* briefingCard_{nullptr};
+    QLabel* briefingText_{nullptr};
+    bool briefingDismissed_{false};
+    bool voiceConversationActive_{false};
+    SystemStats::Snapshot lastSnapshot_;
+    bool haveSnapshot_{false};
+    QString batteryCacheText_;
+    qint64 batteryCacheAtSecs_{0};
+    QProcess* batteryProc_{nullptr};
     QString queued_ollama_prompt_{};
 
     codebeat::ai::ModelRouter model_router_{};

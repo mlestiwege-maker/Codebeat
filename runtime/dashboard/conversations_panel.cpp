@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QTextDocument>
 #include <QToolButton>
 #include <QVBoxLayout>
 
@@ -110,6 +111,16 @@ void ConversationsPanel::setConversations(const QList<codebeat::dashboard::Conve
                                           const QString& activeId) {
     items_ = items;
     activeId_ = activeId;
+    // Cache searchable plain text per conversation (keyed by updatedAt so
+    // unchanged chats are not re-parsed on every save).
+    for (const auto& conv : items_) {
+        if (plainCacheAt_.value(conv.id) != conv.updatedAt) {
+            QTextDocument doc;
+            doc.setHtml(conv.html);
+            plainCache_[conv.id] = doc.toPlainText().toLower();
+            plainCacheAt_[conv.id] = conv.updatedAt;
+        }
+    }
     rebuild();
 }
 
@@ -125,7 +136,8 @@ void ConversationsPanel::rebuild() {
     QString currentGroup;
     int shown = 0;
     for (const auto& conv : items_) {
-        if (!filter.isEmpty() && !conv.title.toLower().contains(filter)) {
+        if (!filter.isEmpty() && !conv.title.toLower().contains(filter) &&
+            !plainCache_.value(conv.id).contains(filter)) {
             continue;
         }
         ++shown;
@@ -176,6 +188,20 @@ void ConversationsPanel::rebuild() {
         timeLabel->setStyleSheet(
             QString("color: %1; font-size: 9px; border: none; background: transparent;").arg(kTextMuted));
         rowLayout->addWidget(timeLabel);
+
+        auto* exportBtn = new QToolButton(row);
+        exportBtn->setText(QStringLiteral("⬇"));
+        exportBtn->setFixedSize(20, 20);
+        exportBtn->setCursor(Qt::PointingHandCursor);
+        exportBtn->setToolTip(QStringLiteral("Export chat"));
+        exportBtn->setStyleSheet(
+            QString("QToolButton { background: transparent; color: %1; border: none; font-size: 11px; }"
+                    "QToolButton:hover { color: #38bdf8; }")
+                .arg(kTextMuted));
+        QObject::connect(exportBtn, &QToolButton::clicked, this, [this, id = conv.id]() {
+            emit exportRequested(id);
+        });
+        rowLayout->addWidget(exportBtn);
 
         auto* delBtn = new QToolButton(row);
         delBtn->setText(QStringLiteral("✕"));

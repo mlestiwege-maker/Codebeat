@@ -33,6 +33,7 @@ public:
     ModelRouter();
 
     [[nodiscard]] QString status() const;
+    void setOllamaModel(const QString& model) { config_.ollamaModel = model; }
     [[nodiscard]] QString routePreview(const QString& prompt) const;
     [[nodiscard]] QString reply(const QString& prompt) const;
 

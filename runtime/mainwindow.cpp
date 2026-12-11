@@ -37,7 +37,9 @@
 #include <QTextCursor>
 #include <QTabBar>
 #include <QStackedWidget>
+#include <QFileDialog>
 #include <QInputDialog>
+#include <QSaveFile>
 #include <QMessageBox>
 #include <QShortcut>
 #include <QToolButton>
@@ -2131,6 +2133,9 @@ void MainWindow::updateVoiceModeBadge() {
         } else if (voice_speaking_in_progress_) {
             navText = QStringLiteral("Speaking");
             navColor = QColor(125, 211, 252);
+        } else if (voiceConversationActive_) {
+            navText = QStringLiteral("In conversation");
+            navColor = QColor(74, 222, 128);
         } else if (standby_listening_enabled_) {
             navText = QStringLiteral("Listening");
             navColor = QColor(74, 222, 128);
@@ -2237,6 +2242,7 @@ void MainWindow::speakText(const QString& text) {
                             voice_speaking_in_progress_ = false;
                             updateVoiceModeBadge();
                             pauseVoiceServer(false);
+                            maybeContinueVoiceConversation();
                          }
                          speechProc->deleteLater();
                      });
@@ -2248,6 +2254,7 @@ void MainWindow::speakText(const QString& text) {
                             voice_speaking_in_progress_ = false;
                             updateVoiceModeBadge();
                             pauseVoiceServer(false);
+                            maybeContinueVoiceConversation();
                          }
                          speechProc->deleteLater();
                      });
@@ -2362,6 +2369,7 @@ void MainWindow::speakText(const QString& text) {
             voice_speaking_in_progress_ = false;
             updateVoiceModeBadge();
             pauseVoiceServer(false);
+            maybeContinueVoiceConversation();
         }
         speechProc->deleteLater();
     }
@@ -2967,6 +2975,7 @@ void MainWindow::setStandbyListening(bool enabled) {
         scheduleNextStandbyCapture(300);
     } else {
         standby_arm_command_window_ = false;
+        voiceConversationActive_ = false;
         stopVoiceServer();
     }
 }
@@ -3009,6 +3018,7 @@ void MainWindow::beginUnlockedSession() {
 }
 
 void MainWindow::endUnlockedSession() {
+    voiceConversationActive_ = false;
     unlocked_session_ = false;
     standby_arm_command_window_ = false;
     if (standbyQueueTimer_ != nullptr) {
@@ -3303,6 +3313,9 @@ void MainWindow::setHeroVisible(bool visible) {
     if (conversationsPanel_ != nullptr) {
         conversationsPanel_->setVisible(!visible);
     }
+    if (briefingCard_ != nullptr) {
+        briefingCard_->setVisible(visible && !briefingDismissed_);
+    }
     if (inputSection_ != nullptr) {
         inputSection_->setVisible(!visible);
     }
@@ -3318,6 +3331,19 @@ void MainWindow::setHeroVisible(bool visible) {
     }
 }
 
+void MainWindow::maybeContinueVoiceConversation() {
+    // Hands-free loop: after a voice-originated reply finishes speaking,
+    // re-arm the follow-up window so the user can keep talking without
+    // repeating the wake word. Ends on timeout (handled in
+    // handleStandbyTranscript), "go to sleep", standby off, or lock.
+    if (!voiceConversationActive_ || !standby_listening_enabled_ || !unlocked_session_) {
+        return;
+    }
+    standby_arm_command_window_ = true;
+    wake_command_until_epoch_secs_ =
+        QDateTime::currentSecsSinceEpoch() + std::max(10, wake_command_window_secs_);
+}
+
 void MainWindow::handleStandbyTranscript(const QString& rawText) {
     const auto normalized = normalizeVoiceTranscript(rawText);
 
@@ -3330,7 +3356,11 @@ void MainWindow::handleStandbyTranscript(const QString& rawText) {
     const bool inCommandWindow = standby_arm_command_window_ && now < wake_command_until_epoch_secs_;
 
     if (!heardWakeWord && !inCommandWindow) {
+        voiceConversationActive_ = false;  // follow-up window expired — back to wake-word standby
         return;  // ambient speech unrelated to Codebeat — stay quietly in standby
+    }
+    if (heardWakeWord) {
+        voiceConversationActive_ = true;
     }
 
     standby_arm_command_window_ = false;
@@ -5466,6 +5496,8 @@ void MainWindow::buildDashboardUi() {
                          [this](const QString& id) { deleteConversationById(id); });
         QObject::connect(conversationsPanel_, &ConversationsPanel::renameRequested, this,
                          [this](const QString& id) { renameConversationById(id); });
+        QObject::connect(conversationsPanel_, &ConversationsPanel::exportRequested, this,
+                         [this](const QString& id) { exportConversationById(id); });
         auto* chatMainCol = new QWidget(chatPage);
         chatMainCol->setStyleSheet(QStringLiteral("QWidget { background: transparent; }"));
         auto* chatMainLayout = new QVBoxLayout(chatMainCol);
@@ -5871,6 +5903,70 @@ auto* inputSection = new QFrame(chatFrame);
     bottomRow->addWidget(quickActions, 1);
     bottomRow->addWidget(currentTaskPanel_, 1);
     bottomRow->addWidget(memoryCardPanel_, 1);
+    // Morning briefing card (proactive Jarvis summary; Home only).
+    {
+        auto* briefingCard = new QWidget(centerCol);
+        briefingCard_ = briefingCard;
+        briefingCard->setObjectName(QStringLiteral("morningBriefingCard"));
+        briefingCard->setAttribute(Qt::WA_StyledBackground, true);
+        briefingCard->setStyleSheet(
+            QStringLiteral("#morningBriefingCard { background-color: rgba(9,16,30,188); border: 1px solid rgba(56,189,248,62); border-radius: 14px; }"));
+        auto* briefingLayout = new QHBoxLayout(briefingCard);
+        briefingLayout->setContentsMargins(12, 8, 12, 8);
+        briefingLayout->setSpacing(10);
+        auto* briefIcon = new QLabel(QStringLiteral("☀"), briefingCard);
+        briefIcon->setFixedSize(36, 36);
+        briefIcon->setAlignment(Qt::AlignCenter);
+        briefIcon->setStyleSheet(
+            QString("QLabel { background-color: rgba(56,189,248,36); border: 1px solid rgba(56,189,248,90); border-radius: 18px; color: %1; font-size: 17px; }")
+                .arg(kAccentCyan));
+        briefingLayout->addWidget(briefIcon, 0, Qt::AlignVCenter);
+        auto* briefTexts = new QWidget(briefingCard);
+        briefTexts->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+        auto* briefTextLayout = new QVBoxLayout(briefTexts);
+        briefTextLayout->setContentsMargins(0, 0, 0, 0);
+        briefTextLayout->setSpacing(1);
+        auto* briefTitle = new QLabel(QStringLiteral("Morning Briefing"), briefTexts);
+        briefTitle->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; font-weight: 700; border: none; background: transparent;")
+                .arg(kTextPrimary));
+        briefingText_ = new QLabel(QStringLiteral("Preparing your briefing, Sir…"), briefTexts);
+        briefingText_->setWordWrap(true);
+        briefingText_->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; border: none; background: transparent;")
+                .arg(kTextSecondary));
+        briefTextLayout->addWidget(briefTitle);
+        briefTextLayout->addWidget(briefingText_);
+        briefingLayout->addWidget(briefTexts, 1);
+        auto* briefBtn = new QPushButton(QStringLiteral("🔊 Brief me"), briefingCard);
+        briefBtn->setCursor(Qt::PointingHandCursor);
+        briefBtn->setMinimumHeight(34);
+        briefBtn->setStyleSheet(
+            "QPushButton { background-color: rgba(2,132,199,160); color: #ffffff; border: 1px solid rgba(56,189,248,130); border-radius: 17px; padding: 4px 14px; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background-color: rgba(2,160,220,190); }");
+        QObject::connect(briefBtn, &QPushButton::clicked, this, [this]() {
+            speakText(morningBriefingText());
+        });
+        briefingLayout->addWidget(briefBtn, 0, Qt::AlignVCenter);
+        auto* dismissBtn = new QToolButton(briefingCard);
+        dismissBtn->setText(QStringLiteral("✕"));
+        dismissBtn->setFixedSize(24, 24);
+        dismissBtn->setCursor(Qt::PointingHandCursor);
+        dismissBtn->setToolTip(QStringLiteral("Dismiss briefing"));
+        dismissBtn->setStyleSheet(
+            QString("QToolButton { background: transparent; color: %1; border: none; font-size: 11px; }"
+                    "QToolButton:hover { color: #f87171; }")
+                .arg(kTextMuted));
+        QObject::connect(dismissBtn, &QToolButton::clicked, this, [this]() {
+            briefingDismissed_ = true;
+            if (briefingCard_ != nullptr) {
+                briefingCard_->hide();
+            }
+        });
+        briefingLayout->addWidget(dismissBtn, 0, Qt::AlignTop);
+        centerLayout->addWidget(briefingCard);
+    }
+
     centerLayout->addLayout(bottomRow);
 
     QObject::connect(recentProjectsPanel_, &RecentProjectsPanel::projectTriggered, this,
@@ -6023,6 +6119,7 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
             workspaceStack_->setCurrentIndex(logsPageIndex_);
         } else if (id == "settings") {
             settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+            refreshSettingsPickers();
             settingsPage_->setConfigSummary(ollamaStatus());
             workspaceStack_->setCurrentIndex(settingsPageIndex_);
         } else if (id == "memory") {
@@ -6123,6 +6220,7 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     QObject::connect(titleBar_, &TitleBar::settingsClicked, this, [this]() {
         navSidebar_->setActiveItem("settings");
         settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+        refreshSettingsPickers();
         settingsPage_->setConfigSummary(ollamaStatus());
         workspaceStack_->setCurrentIndex(settingsPageIndex_);
     });
@@ -6131,6 +6229,7 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     QObject::connect(workspaceSettingsBtn, &QToolButton::clicked, this, [this]() {
         navSidebar_->setActiveItem("settings");
         settingsPage_->setInitialToggleState(autoRefreshEnabled(), standbyListeningEnabled());
+        refreshSettingsPickers();
         settingsPage_->setConfigSummary(ollamaStatus());
         workspaceStack_->setCurrentIndex(settingsPageIndex_);
     });
@@ -6141,6 +6240,75 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
                       [this](bool checked) { runQuickAction(checked ? "refresh auto on" : "refresh auto off"); });
     QObject::connect(settingsPage_, &SettingsPage::standbyListeningToggled, this, [this](bool checked) {
         runQuickAction(checked ? "voice standby on" : "voice standby off");
+    });
+
+    auto restartVoiceServerIfRunning = [this]() {
+        if (voiceServerProcess_ != nullptr) {
+            stopVoiceServer();
+            startVoiceServer();
+        }
+    };
+    QObject::connect(settingsPage_, &SettingsPage::ollamaModelChanged, this, [this](const QString& model) {
+        ollama_model_ = model;
+        model_router_.setOllamaModel(model);
+        persistEnvValue(QStringLiteral("CODEBEAT_OLLAMA_MODEL"), model);
+        pushNotification(QStringLiteral("AI model: ") + model);
+    });
+    QObject::connect(settingsPage_, &SettingsPage::pulseSourceChanged, this,
+                     [this, restartVoiceServerIfRunning](const QString& source) {
+                         persistEnvValue(QStringLiteral("CODEBEAT_PULSE_SOURCE"), source);
+                         restartVoiceServerIfRunning();
+                         pushNotification(QStringLiteral("Microphone: ") + source);
+                     });
+    QObject::connect(settingsPage_, &SettingsPage::whisperModelChanged, this,
+                     [this, restartVoiceServerIfRunning](const QString& model) {
+                         persistEnvValue(QStringLiteral("CODEBEAT_WHISPER_MODEL"), model);
+                         restartVoiceServerIfRunning();
+                         pushNotification(QStringLiteral("Whisper model: ") + model);
+                     });
+    QObject::connect(settingsPage_, &SettingsPage::whisperDownloadRequested, this,
+                     [this, restartVoiceServerIfRunning](const QString& model) {
+                         if (settingsPage_ == nullptr) {
+                             return;
+                         }
+                         settingsPage_->setWhisperStatus(QStringLiteral("Downloading %1…").arg(model), true);
+                         auto* proc = new QProcess(this);
+                         QObject::connect(proc, &QProcess::finished, this,
+                                          [this, proc, model, restartVoiceServerIfRunning](int code, QProcess::ExitStatus status) {
+                                              const bool ok = status == QProcess::NormalExit && code == 0;
+                                              if (settingsPage_ != nullptr) {
+                                                  settingsPage_->setWhisperStatus(
+                                                      ok ? QStringLiteral("✓ %1 ready").arg(model)
+                                                         : QStringLiteral("Download failed — check connection"),
+                                                      false);
+                                              }
+                                              if (ok) {
+                                                  persistEnvValue(QStringLiteral("CODEBEAT_WHISPER_MODEL"), model);
+                                                  if (qEnvironmentVariable("CODEBEAT_WHISPER_MODEL") == model) {
+                                                      restartVoiceServerIfRunning();
+                                                  }
+                                              }
+                                              proc->deleteLater();
+                                          });
+                         proc->start(resolvePythonBin(),
+                                     {QStringLiteral("-c"),
+                                      QStringLiteral("import whisper; whisper.load_model('%1')").arg(model)});
+                     });
+    QObject::connect(settingsPage_, &SettingsPage::ttsEngineChanged, this, [this](const QString& engine) {
+        tts_engine_ = engine;
+        persistEnvValue(QStringLiteral("CODEBEAT_TTS_ENGINE"), engine);
+    });
+    QObject::connect(settingsPage_, &SettingsPage::ttsVoiceChanged, this, [this](const QString& voice) {
+        tts_voice_ = voice;
+        persistEnvValue(QStringLiteral("CODEBEAT_TTS_VOICE"), voice);
+    });
+    QObject::connect(settingsPage_, &SettingsPage::ttsStyleChanged, this, [this](const QString& style) {
+        applyTtsStyle(style);
+        persistEnvValue(QStringLiteral("CODEBEAT_TTS_STYLE"), style);
+    });
+    QObject::connect(settingsPage_, &SettingsPage::ttsRateChanged, this, [this](int rate) {
+        tts_rate_ = rate;
+        persistEnvValue(QStringLiteral("CODEBEAT_TTS_RATE"), QString::number(rate));
     });
 
     // Real system stats: poll every 2s and push into every widget that
@@ -6175,11 +6343,198 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
     pushNotification("Codebeat initialized and ready");
 }
 
+void MainWindow::persistEnvValue(const QString& key, const QString& value) {
+    qputenv(key.toUtf8(), value.toUtf8());
+    const QString path = codebeatRootDir() + "/.env";
+    QStringList lines;
+    bool found = false;
+    QFile in(path);
+    if (in.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        lines = QString::fromUtf8(in.readAll()).split(QLatin1Char('\n'));
+        in.close();
+    }
+    const QString rendered = value.contains(QLatin1Char(' '))
+        ? key + QStringLiteral("=\"") + value + QStringLiteral("\"")
+        : key + QLatin1Char('=') + value;
+    for (auto& line : lines) {
+        if (line.startsWith(key + QLatin1Char('='))) {
+            line = rendered;
+            found = true;
+        }
+    }
+    if (!found) {
+        if (!lines.isEmpty() && !lines.last().isEmpty()) {
+            lines.append(QString{});
+        }
+        lines.append(rendered);
+    }
+    QSaveFile out(path);
+    if (out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        out.write(lines.join(QStringLiteral("\n")).toUtf8());
+        out.commit();
+    }
+}
+
+void MainWindow::refreshSettingsPickers() {
+    if (settingsPage_ == nullptr) {
+        return;
+    }
+    const QString whisper = qEnvironmentVariable("CODEBEAT_WHISPER_MODEL").trimmed();
+    settingsPage_->setWhisperModel(whisper.isEmpty() ? QStringLiteral("tiny.en") : whisper);
+    settingsPage_->setTtsSettings(tts_engine_, tts_voice_, tts_style_, tts_rate_);
+
+    auto* ollamaProc = new QProcess(this);
+    QObject::connect(ollamaProc, &QProcess::finished, this,
+                     [this, ollamaProc](int, QProcess::ExitStatus) {
+                         QStringList models;
+                         const auto lines = QString::fromUtf8(ollamaProc->readAllStandardOutput())
+                                                .split('\n', Qt::SkipEmptyParts);
+                         for (const auto& line : lines) {
+                             const QString name = line.section(QLatin1Char(' '), 0, 0).trimmed();
+                             if (!name.isEmpty() && name != QStringLiteral("NAME")) {
+                                 models.append(name);
+                             }
+                         }
+                         if (settingsPage_ != nullptr) {
+                             settingsPage_->setAiModels(models, ollama_model_);
+                         }
+                         ollamaProc->deleteLater();
+                     });
+    ollamaProc->start(QStringLiteral("ollama"), {QStringLiteral("list")});
+
+    auto* pactlProc = new QProcess(this);
+    QObject::connect(pactlProc, &QProcess::finished, this,
+                     [this, pactlProc](int, QProcess::ExitStatus) {
+                         QStringList sources{QStringLiteral("default")};
+                         const auto lines = QString::fromUtf8(pactlProc->readAllStandardOutput())
+                                                .split('\n', Qt::SkipEmptyParts);
+                         for (const auto& line : lines) {
+                             const auto fields = line.simplified().split(QLatin1Char(' '));
+                             if (fields.size() >= 2) {
+                                 const QString name = fields.at(1);
+                                 if (!name.endsWith(QStringLiteral(".monitor")) &&
+                                     !sources.contains(name)) {
+                                     sources.append(name);
+                                 }
+                             }
+                         }
+                         const QString current = qEnvironmentVariable("CODEBEAT_PULSE_SOURCE").trimmed();
+                         if (settingsPage_ != nullptr) {
+                             settingsPage_->setMicSources(sources, current.isEmpty() ? QStringLiteral("default") : current);
+                         }
+                         pactlProc->deleteLater();
+                     });
+    pactlProc->start(QStringLiteral("pactl"), {QStringLiteral("list"), QStringLiteral("short"), QStringLiteral("sources")});
+}
+
+QString MainWindow::morningBriefingText() {
+    const int hour = QTime::currentTime().hour();
+    const QString greetingWord =
+        (hour < 12) ? QStringLiteral("Good morning") : (hour < 17) ? QStringLiteral("Good afternoon") : QStringLiteral("Good evening");
+
+    QStringList parts;
+    parts.append(QStringLiteral("%1, Sir").arg(greetingWord));
+
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    int dueCount = 0;
+    QString firstDueText;
+    QString nextText;
+    qint64 nextDue = 0;
+    for (const auto& r : reminders_) {
+        if (r.due_epoch_secs <= now) {
+            ++dueCount;
+            if (firstDueText.isEmpty()) {
+                firstDueText = r.text;
+            }
+        } else if (nextDue == 0 || r.due_epoch_secs < nextDue) {
+            nextDue = r.due_epoch_secs;
+            nextText = r.text;
+        }
+    }
+    if (dueCount > 0) {
+        parts.append(QStringLiteral("%1 reminder(s) due%2")
+                         .arg(dueCount)
+                         .arg(firstDueText.isEmpty() ? QString{} : QStringLiteral(": ") + firstDueText));
+    } else if (!nextText.isEmpty()) {
+        parts.append(QStringLiteral("Next reminder at %1: %2")
+                         .arg(QDateTime::fromSecsSinceEpoch(nextDue).toString(QStringLiteral("HH:mm")), nextText));
+    }
+
+    const int unread = static_cast<int>(notifications_.size()) - notificationsReadMark_;
+    if (unread > 0) {
+        parts.append(QStringLiteral("%1 unread notification(s)").arg(unread));
+    }
+
+    if (haveSnapshot_) {
+        const double freeGb = lastSnapshot_.diskTotalGb - lastSnapshot_.diskUsedGb;
+        if (lastSnapshot_.diskTotalGb > 0) {
+            parts.append(QStringLiteral("Disk: %1 GB free%2")
+                             .arg(freeGb, 0, 'f', 0)
+                             .arg(freeGb < 10.0 ? QStringLiteral(" — time to clean up, Sir") : QString{}));
+        }
+    }
+
+    if (!batteryCacheText_.isEmpty()) {
+        parts.append(batteryCacheText_);
+    }
+
+    ensureChatStoreLoaded();
+    const auto convs = chatStore_.conversations();
+    if (!convs.isEmpty()) {
+        parts.append(QStringLiteral("Latest chat: %1").arg(convs.first().title));
+    }
+
+    return parts.join(QStringLiteral(". ")) + QStringLiteral(".");
+}
+
+void MainWindow::refreshBatteryCacheAsync() {
+    if (batteryProc_ != nullptr) {
+        return;
+    }
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (!batteryCacheText_.isEmpty() && now - batteryCacheAtSecs_ < 60) {
+        return;
+    }
+    auto* proc = new QProcess(this);
+    batteryProc_ = proc;
+    QObject::connect(proc, &QProcess::finished, this, [this, proc](int, QProcess::ExitStatus) {
+        const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+        QString pct;
+        QString state;
+        for (const auto& line : out.split('\n')) {
+            const QString t = line.trimmed();
+            if (t.startsWith(QStringLiteral("percentage:"))) {
+                pct = t.mid(11).trimmed();
+            } else if (t.startsWith(QStringLiteral("state:"))) {
+                state = t.mid(6).trimmed();
+            }
+        }
+        if (!pct.isEmpty()) {
+            batteryCacheText_ = QStringLiteral("Battery %1%2").arg(pct, state.isEmpty() ? QString{} : QStringLiteral(" (%1)").arg(state));
+        }
+        batteryCacheAtSecs_ = QDateTime::currentSecsSinceEpoch();
+        batteryProc_ = nullptr;
+        proc->deleteLater();
+        if (briefingText_ != nullptr && !briefingDismissed_) {
+            briefingText_->setText(morningBriefingText());
+        }
+    });
+    QObject::connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        batteryCacheAtSecs_ = QDateTime::currentSecsSinceEpoch();
+        batteryProc_ = nullptr;
+        proc->deleteLater();
+    });
+    proc->start(QStringLiteral("bash"),
+                {QStringLiteral("-lc"), QStringLiteral("upower -i \"$(upower -e 2>/dev/null | grep -i battery | head -n 1)\" 2>/dev/null")});
+}
+
 void MainWindow::refreshDashboardData() {
     if (heroClockLabel_ != nullptr) {
         heroClockLabel_->setText(QDateTime::currentDateTime().toString("hh:mm AP"));
     }
     const auto snap = systemStats_->sample();
+    lastSnapshot_ = snap;
+    haveSnapshot_ = true;
 if (statStrip_ != nullptr) {
         statStrip_->updateStats(snap);
     }
@@ -6196,6 +6551,10 @@ if (statStrip_ != nullptr) {
     if (memoryCardPanel_ != nullptr) {
         memoryCardPanel_->setMemoryInfo(recentLearnedFacts(200).size(),
                                         loadProfile().value(QStringLiteral("goals")).toArray().size());
+    }
+    if (briefingText_ != nullptr && !briefingDismissed_) {
+        briefingText_->setText(morningBriefingText());
+        refreshBatteryCacheAsync();
     }
     updateAiHomeSurface();
 }
@@ -6721,6 +7080,40 @@ void MainWindow::deleteConversationById(const QString& id) {
     }
     chatStore_.save();
     refreshConversationsPanel();
+}
+
+void MainWindow::exportConversationById(const QString& id) {
+    ensureChatStoreLoaded();
+    const auto* conv = chatStore_.find(id);
+    if (conv == nullptr) {
+        return;
+    }
+    QString base = conv->title;
+    base.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9-_ ]+")), QStringLiteral("_"));
+    base = base.trimmed();
+    if (base.isEmpty()) {
+        base = QStringLiteral("chat");
+    }
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("Export chat"), QDir::homePath() + "/" + base + ".md",
+        QStringLiteral("Markdown (*.md);;HTML (*.html)"));
+    if (path.isEmpty()) {
+        return;
+    }
+    QString content;
+    if (path.endsWith(QStringLiteral(".html"), Qt::CaseInsensitive)) {
+        content = conv->html;
+    } else {
+        QTextDocument doc;
+        doc.setHtml(conv->html);
+        content = QStringLiteral("# ") + conv->title + QStringLiteral("\n\n") + doc.toMarkdown();
+    }
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        f.write(content.toUtf8());
+        f.close();
+        pushNotification(QStringLiteral("Exported chat: ") + path);
+    }
 }
 
 void MainWindow::renameConversationById(const QString& id) {

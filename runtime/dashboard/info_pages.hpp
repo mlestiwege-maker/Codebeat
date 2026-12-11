@@ -5,6 +5,9 @@
 QT_BEGIN_NAMESPACE
 class QLabel;
 class QPlainTextEdit;
+class QComboBox;
+class QPushButton;
+class QSpinBox;
 QT_END_NAMESPACE
 
 // Real (not mockup) read-only page for the Security nav item: shows the
@@ -50,13 +53,35 @@ public:
 
     void setConfigSummary(const QString& text);
     void setInitialToggleState(bool autoRefreshEnabled, bool standbyEnabled);
+    void setAiModels(const QStringList& models, const QString& current);
+    void setMicSources(const QStringList& sources, const QString& current);
+    void setWhisperModel(const QString& model);
+    void setTtsSettings(const QString& engine, const QString& voice, const QString& style, int rate);
+    void setWhisperStatus(const QString& text, bool busy);
 
 signals:
     void autoRefreshToggled(bool enabled);
     void standbyListeningToggled(bool enabled);
+    void ollamaModelChanged(const QString& model);
+    void pulseSourceChanged(const QString& source);
+    void whisperModelChanged(const QString& model);
+    void whisperDownloadRequested(const QString& model);
+    void ttsEngineChanged(const QString& engine);
+    void ttsVoiceChanged(const QString& voice);
+    void ttsStyleChanged(const QString& style);
+    void ttsRateChanged(int rate);
 
 private:
     QLabel* configLabel_{nullptr};
     class ToggleSwitch* autoRefreshToggle_{nullptr};
     class ToggleSwitch* standbyToggle_{nullptr};
+    QComboBox* modelCombo_{nullptr};
+    QComboBox* whisperCombo_{nullptr};
+    QPushButton* whisperDownloadBtn_{nullptr};
+    QLabel* whisperStatusLabel_{nullptr};
+    QComboBox* micCombo_{nullptr};
+    QComboBox* ttsEngineCombo_{nullptr};
+    QComboBox* ttsVoiceCombo_{nullptr};
+    QComboBox* ttsStyleCombo_{nullptr};
+    QSpinBox* ttsRateSpin_{nullptr};
 };

@@ -1,6 +1,9 @@
 #include "runtime/dashboard/info_pages.hpp"
 
+#include <QComboBox>
 #include <QFrame>
+#include <QPushButton>
+#include <QSpinBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPlainTextEdit>
@@ -125,6 +128,127 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
     autoRefreshToggle_ = addToggleRow("Auto-refresh UI", "Periodically refresh the chat/voice badges");
     standbyToggle_ = addToggleRow("Voice standby listening", "Listen for the \"Codebeat\" wake word");
 
+
+    // --- Full settings groups (model / mic / whisper / TTS), persisted to .env ---
+    const QString comboStyle =
+        QString("QComboBox {"
+                "  background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px;"
+                "  padding: 5px 10px; font-family: 'Segoe UI'; font-size: 12px;"
+                "}"
+                "QComboBox::drop-down { border: none; width: 22px; }"
+                "QComboBox QAbstractItemView { background-color: %1; color: %2; selection-background-color: #123a52; }")
+            .arg(kBgInset, kTextPrimary, kBorder);
+    auto addGroupTitle = [&](const QString& text) {
+        auto* label = new QLabel(text, card);
+        label->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 11px; font-weight: 700; border: none; margin-top: 4px;")
+                .arg(kAccentCyan));
+        cardLayout->addWidget(label);
+    };
+    auto addComboRow = [&](const QString& labelText, QComboBox*& comboOut, const QStringList& items) {
+        auto* row = new QHBoxLayout();
+        row->setSpacing(10);
+        auto* label = new QLabel(labelText, card);
+        label->setFixedWidth(170);
+        label->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none;")
+                .arg(kTextSecondary));
+        comboOut = new QComboBox(card);
+        comboOut->addItems(items);
+        comboOut->setStyleSheet(comboStyle);
+        row->addWidget(label);
+        row->addWidget(comboOut, 1);
+        cardLayout->addLayout(row);
+        return comboOut;
+    };
+
+    auto* sepAi = new QFrame(card);
+    sepAi->setFrameShape(QFrame::HLine);
+    sepAi->setStyleSheet(QString("background-color: %1; max-height: 1px; border: none;").arg(kBorder));
+    cardLayout->addWidget(sepAi);
+
+    addGroupTitle(QStringLiteral("AI MODEL (OLLAMA)"));
+    addComboRow(QStringLiteral("Model"), modelCombo_, {});
+    QObject::connect(modelCombo_, &QComboBox::currentTextChanged, this,
+                     [this](const QString& t) { if (!t.isEmpty()) emit ollamaModelChanged(t); });
+
+    addGroupTitle(QStringLiteral("VOICE INPUT"));
+    addComboRow(QStringLiteral("Microphone"), micCombo_, {QStringLiteral("default")});
+    QObject::connect(micCombo_, &QComboBox::currentTextChanged, this,
+                     [this](const QString& t) { if (!t.isEmpty()) emit pulseSourceChanged(t); });
+
+    {
+        auto* whisperRow = new QHBoxLayout();
+        whisperRow->setSpacing(10);
+        auto* whisperLabel = new QLabel(QStringLiteral("Whisper model"), card);
+        whisperLabel->setFixedWidth(170);
+        whisperLabel->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none;")
+                .arg(kTextSecondary));
+        whisperRow->addWidget(whisperLabel);
+        whisperCombo_ = new QComboBox(card);
+        whisperCombo_->addItems({QStringLiteral("tiny.en"), QStringLiteral("base.en"),
+                                  QStringLiteral("small.en"), QStringLiteral("medium.en")});
+        whisperCombo_->setStyleSheet(comboStyle);
+        whisperRow->addWidget(whisperCombo_, 1);
+        whisperDownloadBtn_ = new QPushButton(QStringLiteral("Download"), card);
+        whisperDownloadBtn_->setCursor(Qt::PointingHandCursor);
+        whisperDownloadBtn_->setStyleSheet(
+            QString("QPushButton { background-color: rgba(2,132,199,160); color: #ffffff; border: 1px solid rgba(56,189,248,130); border-radius: 8px; padding: 5px 12px; font-family: 'Segoe UI'; font-size: 11px; font-weight: 600; }"
+                    "QPushButton:hover { background-color: rgba(2,160,220,190); }"
+                    "QPushButton:disabled { background-color: rgba(30,41,59,180); color: #64748b; }"));
+        whisperRow->addWidget(whisperDownloadBtn_);
+        cardLayout->addLayout(whisperRow);
+        whisperStatusLabel_ = new QLabel(card);
+        whisperStatusLabel_->setStyleSheet(mutedLabel());
+        cardLayout->addWidget(whisperStatusLabel_);
+        QObject::connect(whisperCombo_, &QComboBox::currentTextChanged, this,
+                         [this](const QString& t) { if (!t.isEmpty()) emit whisperModelChanged(t); });
+        QObject::connect(whisperDownloadBtn_, &QPushButton::clicked, this, [this]() {
+            emit whisperDownloadRequested(whisperCombo_->currentText());
+        });
+    }
+
+    addGroupTitle(QStringLiteral("SPEECH OUTPUT (TTS)"));
+    addComboRow(QStringLiteral("Engine"), ttsEngineCombo_,
+                {QStringLiteral("auto"), QStringLiteral("piper"), QStringLiteral("spd-say"),
+                 QStringLiteral("espeak-ng"), QStringLiteral("espeak")});
+    QObject::connect(ttsEngineCombo_, &QComboBox::currentTextChanged, this,
+                     [this](const QString& t) { emit ttsEngineChanged(t); });
+
+    addComboRow(QStringLiteral("Voice"), ttsVoiceCombo_,
+                {QStringLiteral("en-gb"), QStringLiteral("en-us"), QStringLiteral("en-au"), QStringLiteral("en-in")});
+    ttsVoiceCombo_->setEditable(true);
+    QObject::connect(ttsVoiceCombo_, &QComboBox::currentTextChanged, this,
+                     [this](const QString& t) { if (!t.isEmpty()) emit ttsVoiceChanged(t); });
+
+    addComboRow(QStringLiteral("Style"), ttsStyleCombo_,
+                {QStringLiteral("default"), QStringLiteral("calm"), QStringLiteral("warm"),
+                 QStringLiteral("clear"), QStringLiteral("broadcast")});
+    QObject::connect(ttsStyleCombo_, &QComboBox::currentTextChanged, this,
+                     [this](const QString& t) { emit ttsStyleChanged(t); });
+
+    {
+        auto* rateRow = new QHBoxLayout();
+        rateRow->setSpacing(10);
+        auto* rateLabel = new QLabel(QStringLiteral("Rate (80–260)"), card);
+        rateLabel->setFixedWidth(170);
+        rateLabel->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none;")
+                .arg(kTextSecondary));
+        rateRow->addWidget(rateLabel);
+        ttsRateSpin_ = new QSpinBox(card);
+        ttsRateSpin_->setRange(80, 260);
+        ttsRateSpin_->setStyleSheet(
+            QString("QSpinBox { background-color: %1; color: %2; border: 1px solid %3; border-radius: 8px; padding: 5px 10px; font-family: 'Segoe UI'; font-size: 12px; }"
+                    "QSpinBox::up-button, QSpinBox::down-button { width: 20px; border: none; }")
+                .arg(kBgInset, kTextPrimary, kBorder));
+        rateRow->addWidget(ttsRateSpin_, 1);
+        cardLayout->addLayout(rateRow);
+        QObject::connect(ttsRateSpin_, &QSpinBox::valueChanged, this,
+                         [this](int v) { emit ttsRateChanged(v); });
+    }
+
     auto* sep = new QFrame(card);
     sep->setFrameShape(QFrame::HLine);
     sep->setStyleSheet(QString("background-color: %1; max-height: 1px; border: none;").arg(kBorder));
@@ -153,4 +277,72 @@ void SettingsPage::setInitialToggleState(bool autoRefreshEnabled, bool standbyEn
     const QSignalBlocker b2(standbyToggle_);
     autoRefreshToggle_->setChecked(autoRefreshEnabled);
     standbyToggle_->setChecked(standbyEnabled);
+}
+
+void SettingsPage::setAiModels(const QStringList& models, const QString& current) {
+    if (modelCombo_ == nullptr) {
+        return;
+    }
+    modelCombo_->blockSignals(true);
+    modelCombo_->clear();
+    modelCombo_->addItems(models);
+    if (modelCombo_->findText(current) < 0 && !current.isEmpty()) {
+        modelCombo_->insertItem(0, current);
+    }
+    modelCombo_->setCurrentText(current);
+    modelCombo_->blockSignals(false);
+}
+
+void SettingsPage::setMicSources(const QStringList& sources, const QString& current) {
+    if (micCombo_ == nullptr) {
+        return;
+    }
+    micCombo_->blockSignals(true);
+    micCombo_->clear();
+    micCombo_->addItems(sources);
+    if (micCombo_->findText(current) < 0 && !current.isEmpty()) {
+        micCombo_->insertItem(0, current);
+    }
+    micCombo_->setCurrentText(current.isEmpty() ? QStringLiteral("default") : current);
+    micCombo_->blockSignals(false);
+}
+
+void SettingsPage::setWhisperModel(const QString& model) {
+    if (whisperCombo_ == nullptr) {
+        return;
+    }
+    whisperCombo_->blockSignals(true);
+    whisperCombo_->setCurrentText(model.isEmpty() ? QStringLiteral("tiny.en") : model);
+    whisperCombo_->blockSignals(false);
+}
+
+void SettingsPage::setTtsSettings(const QString& engine, const QString& voice, const QString& style, int rate) {
+    auto setCombo = [](QComboBox* combo, const QString& value) {
+        if (combo == nullptr) {
+            return;
+        }
+        combo->blockSignals(true);
+        if (!value.isEmpty() && combo->findText(value) < 0) {
+            combo->insertItem(0, value);
+        }
+        combo->setCurrentText(value);
+        combo->blockSignals(false);
+    };
+    setCombo(ttsEngineCombo_, engine);
+    setCombo(ttsVoiceCombo_, voice);
+    setCombo(ttsStyleCombo_, style);
+    if (ttsRateSpin_ != nullptr) {
+        ttsRateSpin_->blockSignals(true);
+        ttsRateSpin_->setValue(rate);
+        ttsRateSpin_->blockSignals(false);
+    }
+}
+
+void SettingsPage::setWhisperStatus(const QString& text, bool busy) {
+    if (whisperStatusLabel_ != nullptr) {
+        whisperStatusLabel_->setText(text);
+    }
+    if (whisperDownloadBtn_ != nullptr) {
+        whisperDownloadBtn_->setEnabled(!busy);
+    }
 }
