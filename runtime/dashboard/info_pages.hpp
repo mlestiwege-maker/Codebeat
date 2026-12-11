@@ -6,6 +6,7 @@ QT_BEGIN_NAMESPACE
 class QLabel;
 class QPlainTextEdit;
 class QComboBox;
+class QLineEdit;
 class QPushButton;
 class QSpinBox;
 QT_END_NAMESPACE
@@ -60,6 +61,8 @@ public:
     void setTtsSettings(const QString& engine, const QString& voice, const QString& style, int rate);
     void setWhisperStatus(const QString& text, bool busy);
     void setSemanticStatus(const QString& text, bool busy = false);
+    void setSyncInfo(const QString& address, const QString& token);
+    void setSyncEnabled(bool enabled);
 
 signals:
     void autoRefreshToggled(bool enabled);
@@ -76,6 +79,7 @@ signals:
     void themeSceneChanged(const QString& sceneKey);
     void setupWizardRequested();
     void worklogToggled(bool enabled);
+    void syncToggled(bool enabled);
     void semanticPullRequested();
 
 private:
@@ -94,6 +98,9 @@ private:
     QComboBox* ttsStyleCombo_{nullptr};
     QSpinBox* ttsRateSpin_{nullptr};
     QLabel* semanticStatusLabel_{nullptr};
+    class ToggleSwitch* syncToggle_{nullptr};
+    QLabel* syncAddrLabel_{nullptr};
+    QLineEdit* syncTokenEdit_{nullptr};
     QPushButton* semanticRebuildBtn_{nullptr};
     QPushButton* semanticPullBtn_{nullptr};
 };

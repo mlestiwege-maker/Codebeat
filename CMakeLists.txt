@@ -95,6 +95,8 @@ if(CODEBEAT_BUILD_GUI)
             runtime/dashboard/workflow_builder.cpp
             runtime/dashboard/setup_wizard.hpp
             runtime/dashboard/setup_wizard.cpp
+            runtime/dashboard/phone_sync_server.hpp
+            runtime/dashboard/phone_sync_server.cpp
         )
         target_link_libraries(codebeat_gui PRIVATE Qt6::Widgets Qt6::Concurrent codebeat_core)
         target_compile_definitions(codebeat_gui PRIVATE CODEBEAT_HAS_QT=1)

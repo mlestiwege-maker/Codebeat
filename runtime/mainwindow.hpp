@@ -60,6 +60,7 @@ class DockBar;
 class ConversationsPanel;
 class TasksPanel;
 class SetupWizard;
+class PhoneSyncServer;
 class RecentProjectsPanel;
 class CurrentTaskPanel;
 class MemoryCardPanel;
@@ -220,6 +221,9 @@ private:
     void refreshSettingsPickers();
     void showSetupWizard();
     void maybeShowSetupWizard();
+    QString ensureSyncToken();
+    void startSyncServer();
+    void stopSyncServer();
     void captureWorklogEntry();
     void appendWorklogEntry(const QString& windowTitle, const QString& ocrSnippet);
     void refreshWorklogPanel();
@@ -413,6 +417,8 @@ private:
     bool chatModelsLoaded_{false};
     TasksPanel* tasksPanel_{nullptr};
     SetupWizard* setupWizard_{nullptr};
+    PhoneSyncServer* syncServer_{nullptr};
+    QString syncToken_;
     bool setupWizardShown_{false};
     WorkflowsPanel* workflowsPanel_{nullptr};
     WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};

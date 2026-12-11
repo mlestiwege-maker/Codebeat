@@ -3,6 +3,9 @@
 #include <QComboBox>
 #include <QFrame>
 #include <QPushButton>
+#include <QApplication>
+#include <QLineEdit>
+#include <QClipboard>
 #include <QSpinBox>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -147,6 +150,7 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
     autoRefreshToggle_ = addToggleRow("Auto-refresh UI", "Periodically refresh the chat/voice badges");
     standbyToggle_ = addToggleRow("Voice standby listening", "Listen for the \"Codebeat\" wake word");
     worklogToggle_ = addToggleRow("Screen worklog", "Journal active window + screen text every 5 min (local only, off by default)");
+    syncToggle_ = addToggleRow("Phone companion server", "Serve chat sync for the Android app on your local network");
 
 
     // --- Full settings groups (model / mic / whisper / TTS), persisted to .env ---
@@ -312,6 +316,45 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
         cardLayout->addLayout(semRow);
     }
 
+    addGroupTitle(QStringLiteral("PHONE COMPANION (ANDROID)"));
+    syncAddrLabel_ = new QLabel(QStringLiteral("Starting…"), card);
+    syncAddrLabel_->setStyleSheet(
+        QString("color: %1; font-family: Monospace; font-size: 11px; border: none; background: transparent;")
+            .arg(kTextSecondary));
+    cardLayout->addWidget(syncAddrLabel_);
+    {
+        auto* tokenRow = new QHBoxLayout();
+        tokenRow->setSpacing(8);
+        auto* tokenLabel = new QLabel(QStringLiteral("Pairing token"), card);
+        tokenLabel->setFixedWidth(170);
+        tokenLabel->setStyleSheet(
+            QString("color: %1; font-family: 'Segoe UI'; font-size: 12px; border: none; background: transparent;")
+                .arg(kTextSecondary));
+        tokenRow->addWidget(tokenLabel);
+        syncTokenEdit_ = new QLineEdit(card);
+        syncTokenEdit_->setReadOnly(true);
+        syncTokenEdit_->setStyleSheet(
+            QString("QLineEdit { background-color: rgba(13,20,32,220); color: %1; border: 1px solid rgba(255,255,255,36); border-radius: 8px; padding: 5px 10px; font-family: Monospace; font-size: 11px; }")
+                .arg(kTextPrimary));
+        tokenRow->addWidget(syncTokenEdit_, 1);
+        auto* copyBtn = new QPushButton(QStringLiteral("Copy"), card);
+        copyBtn->setCursor(Qt::PointingHandCursor);
+        copyBtn->setStyleSheet(pillSecondaryStyle());
+        QObject::connect(copyBtn, &QPushButton::clicked, this, [this]() {
+            if (syncTokenEdit_ != nullptr) {
+                QApplication::clipboard()->setText(syncTokenEdit_->text());
+            }
+        });
+        tokenRow->addWidget(copyBtn);
+        cardLayout->addLayout(tokenRow);
+    }
+    {
+        auto* hint = new QLabel(QStringLiteral("On your phone: open the Codebeat companion, enter this address + token, tap Connect."), card);
+        hint->setWordWrap(true);
+        hint->setStyleSheet(mutedLabel());
+        cardLayout->addWidget(hint);
+    }
+
     auto* sep = new QFrame(card);
     sep->setFrameShape(QFrame::HLine);
     sep->setStyleSheet(QString("background-color: %1; max-height: 1px; border: none;").arg(kBorder));
@@ -331,6 +374,8 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
                       [this](bool checked) { emit standbyListeningToggled(checked); });
     QObject::connect(worklogToggle_, &ToggleSwitch::toggled, this,
                       [this](bool checked) { emit worklogToggled(checked); });
+    QObject::connect(syncToggle_, &ToggleSwitch::toggled, this,
+                      [this](bool checked) { emit syncToggled(checked); });
 }
 
 void SettingsPage::setConfigSummary(const QString& text) {
@@ -435,5 +480,21 @@ void SettingsPage::setWhisperStatus(const QString& text, bool busy) {
     }
     if (whisperDownloadBtn_ != nullptr) {
         whisperDownloadBtn_->setEnabled(!busy);
+    }
+}
+
+void SettingsPage::setSyncInfo(const QString& address, const QString& token) {
+    if (syncAddrLabel_ != nullptr) {
+        syncAddrLabel_->setText(address);
+    }
+    if (syncTokenEdit_ != nullptr) {
+        syncTokenEdit_->setText(token);
+    }
+}
+
+void SettingsPage::setSyncEnabled(bool enabled) {
+    if (syncToggle_ != nullptr) {
+        const QSignalBlocker blocker(syncToggle_);
+        syncToggle_->setChecked(enabled);
     }
 }
