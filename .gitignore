@@ -16,6 +16,9 @@ CMakeCache.txt
 cmake_install.cmake
 Makefile
 
+# Downloaded ML models (TTS voices etc.)
+models/
+
 # Binary outputs
 *.apk
 *.aab

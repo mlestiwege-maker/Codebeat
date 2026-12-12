@@ -2478,7 +2478,15 @@ void MainWindow::speakText(const QString& text) {
     }
 
     if (speakable.size() > tts_max_chars_) {
-        speakable = speakable.left(std::max(80, tts_max_chars_ - 3)).trimmed() + "...";
+        // Truncate at a sentence boundary so speech never dies mid-word.
+        QString cut = speakable.left(tts_max_chars_);
+        const int lastStop = std::max({cut.lastIndexOf(QLatin1Char('.')),
+                                       cut.lastIndexOf(QLatin1Char('!')),
+                                       cut.lastIndexOf(QLatin1Char('?'))});
+        if (lastStop > 80) {
+            cut = cut.left(lastStop + 1);
+        }
+        speakable = cut.trimmed() + "...";
     }
 
     QStringList chunks;
@@ -2523,7 +2531,8 @@ void MainWindow::speakText(const QString& text) {
     pauseVoiceServer(true);
 
     QObject::connect(speechProc, &QProcess::finished, this,
-                     [this, speechProc](int, QProcess::ExitStatus) {
+                     [this, speechProc](int exitCode, QProcess::ExitStatus) {
+                         qInfo() << "[tts] speech finished, exitCode:" << exitCode;
                          if (speechProc == activeSpeechProcess_) {
                             activeSpeechProcess_ = nullptr;
                             voice_speaking_in_progress_ = false;
@@ -2535,7 +2544,8 @@ void MainWindow::speakText(const QString& text) {
                      });
 
     QObject::connect(speechProc, &QProcess::errorOccurred, this,
-                     [this, speechProc](QProcess::ProcessError) {
+                     [this, speechProc](QProcess::ProcessError procError) {
+                         qWarning() << "[tts] speech process error:" << procError;
                          if (speechProc == activeSpeechProcess_) {
                             activeSpeechProcess_ = nullptr;
                             voice_speaking_in_progress_ = false;
@@ -2556,6 +2566,7 @@ void MainWindow::speakText(const QString& text) {
         "piper_speaker=\"$7\"; "
         "pause_ms=\"$8\"; "
         "tts_file=\"$9\"; "
+        "piper_bin=\"${10:-piper}\"; "
         ""
         "has() { command -v \"$1\" >/dev/null 2>&1; }; "
         ""
@@ -2563,14 +2574,15 @@ void MainWindow::speakText(const QString& text) {
         "  local text=\"$1\"; "
         "  [[ -n \"$piper_model\" ]] || return 1; "
         "  [[ -f \"$piper_model\" ]] || return 1; "
-        "  has piper || return 1; "
+        "  [[ -x \"$piper_bin\" ]] || has \"$piper_bin\" || return 1; "
         "  local tmp_wav; "
         "  tmp_wav=$(mktemp /tmp/codebeat_tts_XXXXXX.wav) || return 1; "
         "  local speaker_args=(); "
         "  if [[ -n \"$piper_speaker\" && \"$piper_speaker\" != \"-1\" ]]; then "
         "    speaker_args=(--speaker \"$piper_speaker\"); "
         "  fi; "
-        "  if ! printf '%s' \"$text\" | piper --model \"$piper_model\" \"${speaker_args[@]}\" --output_file \"$tmp_wav\" >/dev/null 2>&1; then "
+        "  run_piper() { case \"$(basename \"$piper_bin\")\" in python*) \"$piper_bin\" -m piper \"$@\" ;; *) \"$piper_bin\" \"$@\" ;; esac; }; "
+        "  if ! printf '%s' \"$text\" | run_piper --model \"$piper_model\" \"${speaker_args[@]}\" --output_file \"$tmp_wav\" >/dev/null 2>&1; then "
         "    rm -f \"$tmp_wav\"; return 1; "
         "  fi; "
         "  if has paplay; then paplay \"$tmp_wav\" >/dev/null 2>&1; "
@@ -2637,6 +2649,13 @@ void MainWindow::speakText(const QString& text) {
         QFile::setPermissions(ttsFile.fileName(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
+    const QString piperBinCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/piper");
+    const QString piperPyCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/python");
+    const QString piperBin = QFileInfo::exists(piperBinCandidate)
+                                 ? piperBinCandidate
+                                 : (QFileInfo::exists(piperPyCandidate)
+                                        ? piperPyCandidate
+                                        : QStringLiteral("piper"));
     speechProc->start("bash", {
         "-lc",
         ttsScript,
@@ -2648,7 +2667,8 @@ void MainWindow::speakText(const QString& text) {
         tts_piper_model_path_,
         QString::number(tts_piper_speaker_),
         QString::number(std::clamp(tts_pause_ms_, 0, 400)),
-        ttsFile.fileName()
+        ttsFile.fileName(),
+        piperBin
     });
     if (!speechProc->waitForStarted(800)) {
         if (speechProc == activeSpeechProcess_) {
@@ -5479,6 +5499,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     const auto ttsPiperModel = qEnvironmentVariable("CODEBEAT_TTS_PIPER_MODEL").trimmed();
     if (!ttsPiperModel.isEmpty()) {
         tts_piper_model_path_ = ttsPiperModel;
+    } else {
+        // Default neural voice: bundled Piper model (British male, Jarvis-like).
+        // scripts/ or models/ layout: <root>/models/piper/en_GB-alan-medium.onnx
+        const QString bundled =
+            codebeatRootDir() + QStringLiteral("/models/piper/en_GB-alan-medium.onnx");
+        if (QFileInfo::exists(bundled)) {
+            tts_piper_model_path_ = bundled;
+        }
     }
 
     const auto ttsStyle = qEnvironmentVariable("CODEBEAT_TTS_STYLE").trimmed();
@@ -7468,7 +7496,7 @@ void MainWindow::refreshSettingsPickers() {
         return;
     }
     const QString whisper = qEnvironmentVariable("CODEBEAT_WHISPER_MODEL").trimmed();
-    settingsPage_->setWhisperModel(whisper.isEmpty() ? QStringLiteral("tiny.en") : whisper);
+    settingsPage_->setWhisperModel(whisper.isEmpty() ? QStringLiteral("base.en") : whisper);
     settingsPage_->setTtsSettings(tts_engine_, tts_voice_, tts_style_, tts_rate_);
     settingsPage_->setThemeScene(qEnvironmentVariable("CODEBEAT_THEME_SCENE").trimmed());
     {
@@ -8109,7 +8137,7 @@ void MainWindow::startSyncServer() {
             f.close();
             const QString python = resolvePythonBin();
             const QString model = qEnvironmentVariable("CODEBEAT_WHISPER_MODEL").trimmed().isEmpty()
-                ? QStringLiteral("tiny.en")
+                ? QStringLiteral("base.en")
                 : qEnvironmentVariable("CODEBEAT_WHISPER_MODEL").trimmed();
             QPointer<MainWindow> self(this);
             auto future = QtConcurrent::run([self, python, path, model, done]() {

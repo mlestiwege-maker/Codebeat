@@ -25,7 +25,7 @@ but no VAD/transcription happens — the GUI pauses us while it speaks.
 
 Env:
   CODEBEAT_PULSE_SOURCE   mic source ("default" normally; *.monitor rejected)
-  CODEBEAT_WHISPER_MODEL  default tiny.en
+  CODEBEAT_WHISPER_MODEL  default base.en
   CODEBEAT_VOICE_ONCE_TIMEOUT_S  --once mode give-up wait (default 12)
   CODEBEAT_VAD_FLOOR      absolute RMS floor for speech (default 0.008)
 """
@@ -224,7 +224,7 @@ def read_exact(stream, n):
 def main():
     ap = argparse.ArgumentParser(description="Codebeat continuous voice recognizer")
     ap.add_argument("--source", default=os.environ.get("CODEBEAT_PULSE_SOURCE", "default"))
-    ap.add_argument("--model", default=os.environ.get("CODEBEAT_WHISPER_MODEL", "tiny.en"))
+    ap.add_argument("--model", default=os.environ.get("CODEBEAT_WHISPER_MODEL", "base.en"))
     ap.add_argument("--plain", action="store_true", help="print transcript text only")
     ap.add_argument("--once", action="store_true", help="capture one utterance and exit")
     ap.add_argument("--stdin", action="store_true", help="read raw s16le PCM from stdin")
