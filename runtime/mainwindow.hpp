@@ -424,6 +424,8 @@ private:
     TasksPanel* tasksPanel_{nullptr};
     SetupWizard* setupWizard_{nullptr};
     PhoneSyncServer* syncServer_{nullptr};
+    class QUdpSocket* syncBeaconSocket_{nullptr};
+    QTimer* syncBeaconTimer_{nullptr};
     QString syncToken_;
     int phoneBatteryLevel_{-1};
     bool phoneCharging_{false};

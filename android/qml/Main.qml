@@ -204,6 +204,14 @@ ApplicationWindow {
                     }
                 }
                 Label {
+                    text: "Saved pairing auto-connects when your PC is reachable (same Wi-Fi, or anywhere via Tailscale — see android/README.md)."
+                    color: "#64748b"
+                    font.pixelSize: 11
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
+                    visible: client.token.length > 0
+                }
+                Label {
                     text: client.statusText
                     color: client.connected ? "#34d399" : "#fbbf24"
                     wrapMode: Text.Wrap

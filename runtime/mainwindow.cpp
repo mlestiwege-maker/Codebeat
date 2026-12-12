@@ -49,6 +49,7 @@
 #include <QInputDialog>
 #include <QSaveFile>
 #include <QMessageBox>
+#include <QUdpSocket>
 #include <QNetworkInterface>
 #include <QShortcut>
 #include <QToolButton>
@@ -8215,9 +8216,44 @@ void MainWindow::startSyncServer() {
     } else {
         qWarning() << "[sync] failed to listen on port" << port;
     }
+
+    // LAN discovery beacon: phones listening on UDP 8766 learn our current
+    // address automatically (survives DHCP changes; no manual IP entry).
+    if (syncServer_->isListening()) {
+        if (syncBeaconSocket_ == nullptr) {
+            syncBeaconSocket_ = new QUdpSocket(this);
+        }
+        if (syncBeaconTimer_ == nullptr) {
+            syncBeaconTimer_ = new QTimer(this);
+            connect(syncBeaconTimer_, &QTimer::timeout, this, [this]() {
+                if (syncBeaconSocket_ == nullptr || syncServer_ == nullptr) {
+                    return;
+                }
+                const QByteArray payload = QStringLiteral("CODEBEAT1 %1")
+                                               .arg(syncServer_->port())
+                                               .toUtf8();
+                syncBeaconSocket_->writeDatagram(payload, QHostAddress::Broadcast, 8766);
+                syncBeaconSocket_->writeDatagram(payload, QHostAddress::LocalHost, 8766);
+            });
+        }
+        syncBeaconTimer_->start(4000);
+        // Fire one beacon right away:
+        const QByteArray payload =
+            QStringLiteral("CODEBEAT1 %1").arg(syncServer_->port()).toUtf8();
+        syncBeaconSocket_->writeDatagram(payload, QHostAddress::Broadcast, 8766);
+        syncBeaconSocket_->writeDatagram(payload, QHostAddress::LocalHost, 8766);
+    }
 }
 
 void MainWindow::stopSyncServer() {
+    if (syncBeaconTimer_ != nullptr) {
+        syncBeaconTimer_->stop();
+    }
+    if (syncBeaconSocket_ != nullptr) {
+        syncBeaconSocket_->close();
+        syncBeaconSocket_->deleteLater();
+        syncBeaconSocket_ = nullptr;
+    }
     if (syncServer_ != nullptr) {
         syncServer_->stop();
     }

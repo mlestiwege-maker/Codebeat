@@ -12,6 +12,7 @@ class QAudioOutput;
 class QMediaPlayer;
 class QMediaRecorder;
 class QTimer;
+class QUdpSocket;
 QT_END_NAMESPACE
 
 // Phone-side client for the Codebeat PC sync server (see
@@ -105,6 +106,7 @@ signals:
 private:
     void beginRecording();
     void fetchStatus();
+    void onDiscoveryDatagram();
     void pollCommands();
     void startRing();
     void reportPhoneStatus();
@@ -133,7 +135,10 @@ private:
     bool speakReplies_{false};
     QString phoneBatteryText_;
     bool ringing_{false};
+    bool connecting_{false};
     QTimer* pollTimer_{nullptr};
+    QTimer* reconnectTimer_{nullptr};
+    QUdpSocket* discoverySocket_{nullptr};
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
     QMediaRecorder* recorder_{nullptr};

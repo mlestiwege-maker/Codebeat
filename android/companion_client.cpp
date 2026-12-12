@@ -15,6 +15,7 @@
 #include <QSysInfo>
 #include <QTextDocument>
 #include <QTimer>
+#include <QUdpSocket>
 #include <QUrl>
 
 #include <cmath>
@@ -102,6 +103,66 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
     pollTimer_->setInterval(15000);
     connect(pollTimer_, &QTimer::timeout, this, &CompanionClient::pollCommands);
     pollTimer_->start();
+
+    // LAN discovery: the PC broadcasts "CODEBEAT1 <port>" (UDP 8766) while
+    // its sync server runs; adopt the sender's current address automatically
+    // so DHCP changes never break pairing.
+    discoverySocket_ = new QUdpSocket(this);
+    if (discoverySocket_->bind(QHostAddress::AnyIPv4, 8766,
+                               QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
+        connect(discoverySocket_, &QUdpSocket::readyRead, this,
+                &CompanionClient::onDiscoveryDatagram);
+    }
+
+    // Sign-in-once: with a saved token the app auto-connects on launch,
+    // retries while foregrounded, and reconnects immediately on foreground.
+    reconnectTimer_ = new QTimer(this);
+    reconnectTimer_->setInterval(10000);
+    connect(reconnectTimer_, &QTimer::timeout, this, [this]() {
+        if (!connected_ && !connecting_ && !token_.isEmpty() &&
+            QGuiApplication::applicationState() == Qt::ApplicationActive) {
+            connectToServer();
+        }
+    });
+    reconnectTimer_->start();
+    if (qGuiApp != nullptr) {
+        connect(qGuiApp, &QGuiApplication::applicationStateChanged, this,
+                [this](Qt::ApplicationState state) {
+                    if (state == Qt::ApplicationActive && !connected_ && !connecting_ &&
+                        !token_.isEmpty()) {
+                        connectToServer();
+                    }
+                });
+    }
+    if (!token_.isEmpty()) {
+        QTimer::singleShot(600, this, &CompanionClient::connectToServer);
+    }
+}
+
+void CompanionClient::onDiscoveryDatagram() {
+    while (discoverySocket_->hasPendingDatagrams()) {
+        QByteArray data(static_cast<qsizetype>(discoverySocket_->pendingDatagramSize()), '\0');
+        QHostAddress sender;
+        quint16 senderPort = 0;
+        discoverySocket_->readDatagram(data.data(), data.size(), &sender, &senderPort);
+        const QString payload = QString::fromUtf8(data).trimmed();
+        if (!payload.startsWith(QStringLiteral("CODEBEAT1 "))) {
+            continue;
+        }
+        bool ok = false;
+        const int port = payload.mid(10).trimmed().toInt(&ok);
+        if (!ok || port <= 0 || port > 65535) {
+            continue;
+        }
+        const QString discovered = QStringLiteral("http://%1:%2").arg(sender.toString()).arg(port);
+        if (discovered != pcUrl_) {
+            setPcUrl(discovered);
+            setStatus(QStringLiteral("Found Codebeat on this network: %1").arg(discovered));
+        }
+        if (!token_.isEmpty() && !connected_ && !connecting_) {
+            connectToServer();
+        }
+    }
 }
 
 void CompanionClient::setPcUrl(const QString& url) {
@@ -188,12 +249,17 @@ void CompanionClient::fail(const QString& message) {
 }
 
 void CompanionClient::connectToServer() {
+    if (connecting_) {
+        return;
+    }
+    connecting_ = true;
     setBusy(true);
     setStatus(QStringLiteral("Connecting to %1…").arg(pcUrl_));
     QNetworkRequest req(apiUrl(QStringLiteral("/api/ping")));
     req.setTransferTimeout(10000);
     QNetworkReply* reply = nam_.get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        connecting_ = false;
         const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         reply->deleteLater();
         if (code == 200) {

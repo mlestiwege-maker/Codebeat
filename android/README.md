@@ -41,6 +41,40 @@ The app remembers the last pairing (QSettings), so reconnecting is one tap
 after the first successful pairing. Note: the PC app must be running for
 chat/STT to work — the phone deliberately has no offline brain of its own.
 
+## Auto-connect, discovery, and connecting from anywhere
+
+Pairing is **once**: the address + token are saved on the phone. After that:
+
+- The app **auto-connects on launch**, retries every 10 s while foregrounded,
+  and reconnects immediately when you reopen it — no tapping Connect each time.
+- While its sync server runs, the PC **broadcasts a discovery beacon**
+  (`CODEBEAT1 <port>` on UDP 8766 every 4 s). On the same Wi-Fi the phone
+  adopts the PC's current address automatically — DHCP changes never break
+  pairing, and you never have to type an IP again.
+- The connect dot in the header shows live state; the Home hub (status,
+  reminders, standby/speak toggles, clipboard, PC lock/media, files, find-my-phone)
+  opens automatically after a successful connection.
+
+**From anywhere (free, encrypted): Tailscale.** ChatGPT-style "sign in anywhere"
+needs a cloud server; Codebeat stays local-first, so use a private VPN instead:
+
+1. Install [Tailscale](https://tailscale.com) (free tier) on the PC and the phone,
+   sign both into the same account. Each device gets a stable `100.x.x.x` address.
+2. On the PC, note its Tailscale IP (Settings ▸ Phone Companion works too —
+   it shows the LAN address; the tailnet IP is in the Tailscale tray/menu).
+3. In the phone app, set the PC address once to `http://100.x.x.x:8765`
+   (same pairing token). From then on it auto-connects from anywhere —
+   café, office, abroad — over WireGuard-encrypted traffic.
+
+Discovery beacons only work on the local network; off-LAN the saved
+Tailscale address is used, and auto-connect/retry handles the rest.
+
+> ⚠ Do **not** port-forward port 8765 to the internet: the sync API is plain
+> HTTP with a bearer token as its only auth. Tailscale (or another WireGuard
+> VPN) keeps that token private. On your own LAN the token is the boundary —
+> anyone with it can chat/use the PC endpoints, so treat `sync_token.txt`
+> like a password (it's stored mode 0600).
+
 ## Rebuild the APK
 
 Prerequisites on the PC:
