@@ -11,11 +11,13 @@ PhoneSyncServer::PhoneSyncServer(QObject* parent) : QObject(parent) {
     connect(server_, &QTcpServer::newConnection, this, &PhoneSyncServer::onNewConnection);
 }
 
-void PhoneSyncServer::setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts) {
+void PhoneSyncServer::setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts,
+                                  FileHandler file) {
     jsonHandler_ = std::move(json);
     chatHandler_ = std::move(chat);
     sttHandler_ = std::move(stt);
     ttsHandler_ = std::move(tts);
+    fileHandler_ = std::move(file);
 }
 
 bool PhoneSyncServer::listen(quint16 port) {
@@ -188,6 +190,22 @@ void PhoneSyncServer::routeRequest(QTcpSocket* socket, const QString& method, co
         sttHandler_(body, [this, guard](const QString& text) {
             if (guard != nullptr) {
                 respondJson(guard.data(), 200, {{QStringLiteral("text"), text}});
+            }
+        });
+        return;
+    }
+
+    if (method == QStringLiteral("POST") && path == QStringLiteral("/api/files")) {
+        const QString filename = QString::fromUtf8(
+            QByteArray::fromPercentEncoding(headers.value(QStringLiteral("x-codebeat-filename")).toUtf8()));
+        if (filename.isEmpty() || body.isEmpty() || !fileHandler_) {
+            respondJson(socket, 400, {{QStringLiteral("error"), QStringLiteral("bad file upload")}});
+            return;
+        }
+        QPointer<QTcpSocket> guard(socket);
+        fileHandler_(filename, body, [this, guard](const QJsonObject& reply) {
+            if (guard != nullptr) {
+                respondJson(guard.data(), 200, reply);
             }
         });
         return;

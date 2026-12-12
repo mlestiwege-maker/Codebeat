@@ -11,6 +11,7 @@ QT_BEGIN_NAMESPACE
 class QAudioOutput;
 class QMediaPlayer;
 class QMediaRecorder;
+class QTimer;
 QT_END_NAMESPACE
 
 // Phone-side client for the Codebeat PC sync server (see
@@ -32,6 +33,7 @@ class CompanionClient final : public QObject {
     Q_PROPERTY(bool standbyEnabled READ standbyEnabled NOTIFY standbyEnabledChanged)
     Q_PROPERTY(bool speakReplies READ speakReplies WRITE setSpeakReplies NOTIFY speakRepliesChanged)
     Q_PROPERTY(QString phoneBatteryText READ phoneBatteryText NOTIFY phoneBatteryTextChanged)
+    Q_PROPERTY(bool ringing READ ringing NOTIFY ringingChanged)
     Q_PROPERTY(bool supportsAudio READ supportsAudio CONSTANT)
 
 public:
@@ -54,6 +56,7 @@ public:
     bool speakReplies() const { return speakReplies_; }
     void setSpeakReplies(bool on);
     QString phoneBatteryText() const { return phoneBatteryText_; }
+    bool ringing() const { return ringing_; }
     bool supportsAudio() const {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
         return true;
@@ -76,6 +79,10 @@ public:
     Q_INVOKABLE void pullClipboard();
     Q_INVOKABLE void lockPc();
     Q_INVOKABLE void mediaAction(const QString& action);
+    Q_INVOKABLE void sendFile(const QString& localPath);
+    Q_INVOKABLE void sendLatestPhoto();
+    Q_INVOKABLE void ringPhone();
+    Q_INVOKABLE void stopRing();
 
 signals:
     void pcUrlChanged();
@@ -91,11 +98,14 @@ signals:
     void standbyEnabledChanged();
     void speakRepliesChanged();
     void phoneBatteryTextChanged();
+    void ringingChanged();
     void conversationOpened();
 
 private:
     void beginRecording();
     void fetchStatus();
+    void pollCommands();
+    void startRing();
     void reportPhoneStatus();
     int readBatteryLevel(bool* chargingOut);
     void setBusy(bool busy);
@@ -121,6 +131,8 @@ private:
     bool standbyEnabled_{false};
     bool speakReplies_{false};
     QString phoneBatteryText_;
+    bool ringing_{false};
+    QTimer* pollTimer_{nullptr};
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
     QMediaRecorder* recorder_{nullptr};

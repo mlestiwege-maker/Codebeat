@@ -422,6 +422,7 @@ private:
     int phoneBatteryLevel_{-1};
     bool phoneCharging_{false};
     QString phoneModel_;
+    bool phoneRingPending_{false};
     bool setupWizardShown_{false};
     WorkflowsPanel* workflowsPanel_{nullptr};
     WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};

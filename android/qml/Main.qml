@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 ApplicationWindow {
@@ -97,6 +98,54 @@ ApplicationWindow {
         id: stack
         anchors.fill: parent
         initialItem: settingsPage
+    }
+
+    FileDialog {
+        id: filePicker
+        title: "Send file to PC"
+        onAccepted: {
+            var p = selectedFile.toLocalFile();
+            if (p)
+                client.sendFile(p);
+        }
+    }
+
+    // Find-my-phone ringing overlay (tap anywhere to stop)
+    Rectangle {
+        anchors.fill: parent
+        z: 100
+        visible: client.ringing
+        color: "#b91c1c"
+        opacity: 0.95
+        Column {
+            anchors.centerIn: parent
+            spacing: 16
+            width: parent.width - 40
+            Text {
+                text: "📞"
+                font.pixelSize: 72
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
+            Label {
+                text: "CODEBEAT IS RINGING"
+                color: "white"
+                font.pixelSize: 24
+                font.bold: true
+                anchors.horizontalCenter: parent.horizontalCenter
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                width: parent.width
+            }
+            Label {
+                text: "Tap anywhere to stop"
+                color: "white"
+                anchors.horizontalCenter: parent.horizontalCenter
+            }
+        }
+        MouseArea {
+            anchors.fill: parent
+            onClicked: client.stopRing()
+        }
     }
 
     Component {
@@ -439,6 +488,56 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     onClicked: client.mediaAction("volup")
                                 }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
+                        implicitHeight: fileCol.implicitHeight + 24
+                        Column {
+                            id: fileCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+                            Label {
+                                text: "FILES & FIND"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Button {
+                                    text: "📁  Send file…"
+                                    Layout.fillWidth: true
+                                    onClicked: filePicker.open()
+                                }
+                                Button {
+                                    text: "📷  Latest photo"
+                                    Layout.fillWidth: true
+                                    onClicked: client.sendLatestPhoto()
+                                }
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Button {
+                                    text: "🔔  Ring my phone (test)"
+                                    Layout.fillWidth: true
+                                    onClicked: client.ringPhone()
+                                }
+                            }
+                            Label {
+                                text: "Files land in ~/Downloads/Codebeat on the PC. The PC (or voice) can ring this phone too — it checks every ~15s while connected."
+                                color: "#64748b"
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                                width: parent.width
                             }
                         }
                     }

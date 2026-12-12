@@ -7773,6 +7773,18 @@ void MainWindow::startSyncServer() {
                 }
                 return {400, {{QStringLiteral("error"), QStringLiteral("unknown power action")}}};
             }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/ring")) {
+                phoneRingPending_ = true;
+                return {200, {{QStringLiteral("ok"), true}}};
+            }
+            if (method == QStringLiteral("GET") && path == QStringLiteral("/api/phone-commands")) {
+                QJsonArray commands;
+                if (phoneRingPending_) {
+                    commands.append(QStringLiteral("ring"));
+                    phoneRingPending_ = false;
+                }
+                return {200, {{QStringLiteral("commands"), commands}}};
+            }
             if (method == QStringLiteral("POST") && path == QStringLiteral("/api/media")) {
                 const QString a = body.value(QStringLiteral("action")).toString();
                 bool ok = false;
@@ -8067,6 +8079,36 @@ void MainWindow::startSyncServer() {
                 }, Qt::QueuedConnection);
             });
             (void)future;
+        },
+        [this](const QString& filename, const QByteArray& bytes,
+               std::function<void(const QJsonObject&)> respond) {
+            QString safe = QFileInfo(filename).fileName().trimmed();
+            if (safe.isEmpty() || safe == QStringLiteral(".") || safe == QStringLiteral("..")) {
+                safe = QStringLiteral("shared_file");
+            }
+            QString dir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+            if (dir.isEmpty()) {
+                dir = QDir::homePath();
+            }
+            dir += QStringLiteral("/Codebeat");
+            QDir().mkpath(dir);
+            QString path = dir + QLatin1Char('/') + safe;
+            const QString stem = QFileInfo(safe).completeBaseName();
+            const QString suffix = QFileInfo(safe).suffix();
+            for (int n = 2; QFileInfo::exists(path); ++n) {
+                path = dir + QLatin1Char('/') + stem +
+                       QStringLiteral(" (%1)").arg(n) +
+                       (suffix.isEmpty() ? QString{} : QLatin1Char('.') + suffix);
+            }
+            QFile f(path);
+            bool ok = f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+            f.close();
+            if (ok) {
+                pushNotification(QStringLiteral("Phone sent a file: %1").arg(safe));
+            }
+            respond({{QStringLiteral("ok"), ok},
+                     {QStringLiteral("path"), ok ? path : QString{}},
+                     {QStringLiteral("size"), bytes.size()}});
         });
 
     bool ok = false;

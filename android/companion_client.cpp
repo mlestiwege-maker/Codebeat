@@ -1,7 +1,10 @@
 #include "companion_client.hpp"
 
 #include <QClipboard>
+#include <QDir>
+#include <QDirIterator>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -13,6 +16,9 @@
 #include <QTextDocument>
 #include <QTimer>
 #include <QUrl>
+
+#include <cmath>
+#include <cstring>
 
 #if defined(Q_OS_ANDROID)
 #include <QJniObject>
@@ -28,6 +34,48 @@
 #include <QMediaRecorder>
 #include <QPermission>
 #endif
+
+namespace {
+// Looping find-my-phone beep: 0.4s 990Hz tone + 0.2s gap, 22.05kHz mono WAV.
+QByteArray makeRingToneWav() {
+    const int rate = 22050;
+    const int toneSamples = rate * 400 / 1000;
+    const int totalSamples = rate * 600 / 1000;
+    QByteArray data(44 + totalSamples * 2, '\0');
+    auto put32 = [&data](int off, quint32 v) {
+        data[off] = char(v & 0xff);
+        data[off + 1] = char((v >> 8) & 0xff);
+        data[off + 2] = char((v >> 16) & 0xff);
+        data[off + 3] = char((v >> 24) & 0xff);
+    };
+    auto put16 = [&data](int off, quint16 v) {
+        data[off] = char(v & 0xff);
+        data[off + 1] = char((v >> 8) & 0xff);
+    };
+    std::memcpy(data.data(), "RIFF", 4);
+    put32(4, quint32(36 + totalSamples * 2));
+    std::memcpy(data.data() + 8, "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 1);
+    put16(22, 1);
+    put32(24, quint32(rate));
+    put32(28, quint32(rate * 2));
+    put16(32, 2);
+    put16(34, 16);
+    std::memcpy(data.data() + 36, "data", 4);
+    put32(40, quint32(totalSamples * 2));
+    for (int i = 0; i < totalSamples; ++i) {
+        qint16 sample = 0;
+        if (i < toneSamples) {
+            const double t = double(i) / double(rate);
+            sample = qint16(std::sin(2.0 * 3.141592653589793 * 990.0 * t) * 0.6 * 32767.0);
+        }
+        data[44 + i * 2] = char(sample & 0xff);
+        data[44 + i * 2 + 1] = char((sample >> 8) & 0xff);
+    }
+    return data;
+}
+} // namespace
 
 CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
@@ -48,6 +96,12 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
     pcUrl_ = settings.value(QStringLiteral("pcUrl"), pcUrl_).toString();
     token_ = settings.value(QStringLiteral("token")).toString();
     speakReplies_ = settings.value(QStringLiteral("speakReplies"), false).toBool();
+
+    // Poll for PC-issued phone commands (find-my-phone ring) while paired.
+    pollTimer_ = new QTimer(this);
+    pollTimer_->setInterval(15000);
+    connect(pollTimer_, &QTimer::timeout, this, &CompanionClient::pollCommands);
+    pollTimer_->start();
 }
 
 void CompanionClient::setPcUrl(const QString& url) {
@@ -629,6 +683,144 @@ void CompanionClient::mediaAction(const QString& action) {
     req.setTransferTimeout(15000);
     QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
     connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
+}
+
+void CompanionClient::pollCommands() {
+    if (!connected_ || ringing_) {
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/phone-commands")));
+    req.setTransferTimeout(10000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            return;
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            return;
+        }
+        for (const auto& cmd : doc.object().value(QStringLiteral("commands")).toArray()) {
+            if (cmd.toString() == QStringLiteral("ring")) {
+                startRing();
+                break;
+            }
+        }
+    });
+}
+
+void CompanionClient::startRing() {
+    if (ringing_) {
+        return;
+    }
+    ringing_ = true;
+    emit ringingChanged();
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    const QString path = QStandardPaths::writableLocation(QStandardPaths::TempLocation) +
+                         QStringLiteral("/codebeat_ring.wav");
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(makeRingToneWav());
+        f.close();
+        player_->setLoops(QMediaPlayer::Infinite);
+        player_->setSource(QUrl::fromLocalFile(path));
+        player_->play();
+    }
+#endif
+}
+
+void CompanionClient::stopRing() {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    player_->stop();
+#endif
+    if (ringing_) {
+        ringing_ = false;
+        emit ringingChanged();
+    }
+    setStatus(QStringLiteral("Ring stopped"));
+}
+
+void CompanionClient::ringPhone() {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("action"), QStringLiteral("ring")}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/ring")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        setStatus(code == 200 ? QStringLiteral("🔔 Ring queued — this phone rings within ~15s")
+                              : QStringLiteral("Ring failed (HTTP %1)").arg(code));
+    });
+}
+
+void CompanionClient::sendFile(const QString& localPath) {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    QFile f(localPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        setStatus(QStringLiteral("Could not open file (permission?)"));
+        return;
+    }
+    const QByteArray bytes = f.readAll();
+    f.close();
+    if (bytes.isEmpty()) {
+        setStatus(QStringLiteral("File is empty"));
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/files")));
+    req.setRawHeader("X-Codebeat-Filename",
+                     QFileInfo(localPath).fileName().toUtf8().toPercentEncoding());
+    req.setTransferTimeout(180000);
+    setStatus(QStringLiteral("Sending %1 (%2 KB) to PC…")
+                  .arg(QFileInfo(localPath).fileName())
+                  .arg(bytes.size() / 1024));
+    QNetworkReply* reply = nam_.post(req, bytes);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        const bool ok = code == 200 && err.error == QJsonParseError::NoError &&
+                        doc.object().value(QStringLiteral("ok")).toBool(false);
+        setStatus(ok ? QStringLiteral("✓ File received by PC")
+                     : QStringLiteral("File send failed (HTTP %1)").arg(code));
+    });
+}
+
+void CompanionClient::sendLatestPhoto() {
+    const QString root = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (root.isEmpty()) {
+        setStatus(QStringLiteral("No Pictures folder accessible on this device"));
+        return;
+    }
+    const QStringList exts{QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"),
+                           QStringLiteral("*.png"), QStringLiteral("*.webp")};
+    QDateTime newest;
+    QString newestPath;
+    QDirIterator it(root, exts, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QFileInfo info(it.next());
+        if (info.lastModified() > newest) {
+            newest = info.lastModified();
+            newestPath = info.absoluteFilePath();
+        }
+    }
+    if (newestPath.isEmpty()) {
+        setStatus(QStringLiteral("No photos found in Pictures (permission may be denied)"));
+        return;
+    }
+    sendFile(newestPath);
 }
 
 void CompanionClient::recordAndTranscribe() {

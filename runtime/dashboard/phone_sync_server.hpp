@@ -30,6 +30,10 @@ QT_END_NAMESPACE
 //   GET    /api/status                   (dashboard snapshot for the phone hub)
 //   POST   /api/standby                  {enabled} -> {ok, standby}
 //   POST   /api/tts                      {text} -> audio/wav bytes
+//   POST   /api/files                    (raw bytes, X-Codebeat-Filename
+//                                         header) -> {ok, path, size}
+//   POST   /api/ring                     queue a "ring" command for the phone
+//   GET    /api/phone-commands           -> {commands:[...]} (consumes queue)
 class PhoneSyncServer final : public QObject {
     Q_OBJECT
 
@@ -47,11 +51,15 @@ public:
     // thread. Empty bytes => synthesis unavailable (500 to the client).
     using BinaryHandler = std::function<void(const QString& text,
                                              std::function<void(const QByteArray&)> done)>;
+    // File upload: invoked with (filename, bytes); respond(JSON) once.
+    using FileHandler = std::function<void(const QString& filename, const QByteArray& bytes,
+                                           std::function<void(const QJsonObject&)> respond)>;
 
     explicit PhoneSyncServer(QObject* parent = nullptr);
 
     void setToken(const QString& token) { token_ = token; }
-    void setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts = {});
+    void setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts = {},
+                     FileHandler file = {});
 
     bool listen(quint16 port);
     void stop();
@@ -74,5 +82,6 @@ private:
     ChatHandler chatHandler_;
     SttHandler sttHandler_;
     BinaryHandler ttsHandler_;
+    FileHandler fileHandler_;
     QHash<QTcpSocket*, QByteArray> buffers_;
 };
