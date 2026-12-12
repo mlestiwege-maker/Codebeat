@@ -823,6 +823,35 @@ void CompanionClient::sendLatestPhoto() {
     sendFile(newestPath);
 }
 
+void CompanionClient::smartHome(const QString& domain, const QString& entity, const QString& action) {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("domain"), domain},
+                           {QStringLiteral("entity"), entity},
+                           {QStringLiteral("action"), action}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/ha")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, action]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        const bool configured = err.error == QJsonParseError::NoError &&
+                                doc.object().value(QStringLiteral("configured")).toBool(false);
+        if (code != 200) {
+            setStatus(QStringLiteral("Smart home failed (HTTP %1)").arg(code));
+        } else if (!configured) {
+            setStatus(QStringLiteral("Smart home not configured — set CODEBEAT_HA_URL on the PC"));
+        } else {
+            setStatus(QStringLiteral("Smart home: lights %1…").arg(action));
+        }
+    });
+}
+
 void CompanionClient::recordAndTranscribe() {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
     if (busy_) {

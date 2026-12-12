@@ -112,6 +112,9 @@ public:
     QString safetySummary();
     QString voiceAuditLogTail(int maxLines = 300) const;
     QList<codebeat::ai::ModelRouter::ModelEntry> aiModelEntries() const;
+    QString pickAutoModel(const QString& prompt);
+    void runSmartHomeAction(const QString& domain, const QString& entityId, const QString& action);
+    void runProjectTests();
     bool autoRefreshEnabled() const { return auto_refresh_enabled_; }
     bool standbyListeningEnabled() const { return standby_listening_enabled_; }
     bool ollamaEnabled() const { return ollama_enabled_; }

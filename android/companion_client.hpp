@@ -79,6 +79,7 @@ public:
     Q_INVOKABLE void pullClipboard();
     Q_INVOKABLE void lockPc();
     Q_INVOKABLE void mediaAction(const QString& action);
+    Q_INVOKABLE void smartHome(const QString& domain, const QString& entity, const QString& action);
     Q_INVOKABLE void sendFile(const QString& localPath);
     Q_INVOKABLE void sendLatestPhoto();
     Q_INVOKABLE void ringPhone();

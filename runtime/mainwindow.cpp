@@ -200,9 +200,11 @@ QString MainWindow::ollamaChatWithTools(const QString& prompt) {
 
     {
         const auto* activeConv = chatStore_.find(activeConversationId_);
-        model_router_.setOllamaModel(activeConv != nullptr && !activeConv->model.isEmpty()
-                                          ? activeConv->model
-                                          : ollama_model_);
+        QString chosenModel = activeConv != nullptr ? activeConv->model : QString{};
+        if (chosenModel.isEmpty()) {
+            chosenModel = pickAutoModel(prompt);  // Coding/Fast route by prompt shape
+        }
+        model_router_.setOllamaModel(!chosenModel.isEmpty() ? chosenModel : ollama_model_);
     }
     const QString effectivePrompt = concise_mode_
         ? prompt + QStringLiteral("\n\nPlease answer very concisely: at most 2-3 short sentences, no lists or examples.")
@@ -4301,6 +4303,35 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
         return "Focus mode off, Sir.";
     }
 
+    if (lowered == "lights on" || lowered == "turn on the lights" || lowered == "turn the lights on") {
+        handled = true;
+        runSmartHomeAction(QStringLiteral("light"), QString{}, QStringLiteral("on"));
+        return "Turning the lights on, Sir.";
+    }
+
+    if (lowered == "lights off" || lowered == "turn off the lights" || lowered == "turn the lights off") {
+        handled = true;
+        runSmartHomeAction(QStringLiteral("light"), QString{}, QStringLiteral("off"));
+        return "Turning the lights off, Sir.";
+    }
+
+    if (lowered.startsWith("ha ") && lowered.size() > 3) {
+        const QStringList haParts = lowered.mid(3).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (haParts.size() >= 2 && (haParts.last() == "on" || haParts.last() == "off") &&
+            haParts.first().contains(QLatin1Char('.'))) {
+            handled = true;
+            runSmartHomeAction(haParts.first().section(QLatin1Char('.'), 0, 0), haParts.first(),
+                               haParts.last());
+            return QString("Smart home: %1 %2, Sir.").arg(haParts.first(), haParts.last());
+        }
+    }
+
+    if (lowered == "run tests" || lowered == "run project tests" || lowered == "test the project") {
+        handled = true;
+        runProjectTests();
+        return "Running the project tests, Sir. I'll report here when they finish.";
+    }
+
     if (lowered == "stop listening" || lowered == "go to sleep" || lowered == "quiet mode" || lowered == "never mind") {
         handled = true;
         if (activeVoiceProcess_ && activeVoiceProcess_->state() == QProcess::Running) {
@@ -4422,6 +4453,28 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
             return err.isEmpty() ? "Could not summarize diff." : err.left(240);
         }
         return out.isEmpty() ? "No unstaged diff right now." : out;
+    }
+
+    if (lowered == "code diff" || lowered == "full diff" || lowered == "show diff") {
+        handled = true;
+        QProcess proc;
+        proc.setWorkingDirectory(rootDir.absolutePath());
+        proc.start("git", {"--no-pager", "diff"});
+        if (!proc.waitForFinished(6000)) {
+            proc.kill();
+            return "Diff timed out.";
+        }
+        const QString out = QString::fromUtf8(proc.readAllStandardOutput());
+        if (out.trimmed().isEmpty()) {
+            return "No unstaged diff right now.";
+        }
+        QDir().mkpath(rootDir.absolutePath() + "/data/processed");
+        QFile f(rootDir.absolutePath() + "/data/processed/last_diff.txt");
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            f.write(out.toUtf8());
+            f.close();
+        }
+        return out.left(1000) + "\n[Full diff saved to data/processed/last_diff.txt]";
     }
 
     if (lowered == "code recent commits" || lowered == "recent commits") {
@@ -7745,6 +7798,8 @@ void MainWindow::startSyncServer() {
                           QJsonObject{{QStringLiteral("battery"), phoneBatteryLevel_},
                                       {QStringLiteral("charging"), phoneCharging_},
                                       {QStringLiteral("model"), phoneModel_}}},
+                         {QStringLiteral("haConfigured"),
+                          !qEnvironmentVariable("CODEBEAT_HA_URL").trimmed().isEmpty()},
                          {QStringLiteral("port"), syncServer_ != nullptr ? static_cast<int>(syncServer_->port()) : 8765}}};
             }
             if (method == QStringLiteral("POST") && path == QStringLiteral("/api/standby")) {
@@ -7795,6 +7850,22 @@ void MainWindow::startSyncServer() {
                             {{QStringLiteral("ok"), started}, {QStringLiteral("action"), QStringLiteral("lock")}}};
                 }
                 return {400, {{QStringLiteral("error"), QStringLiteral("unknown power action")}}};
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/ha")) {
+                const QString domain = body.value(QStringLiteral("domain")).toString().trimmed().toLower();
+                const QString entity = body.value(QStringLiteral("entity")).toString().trimmed().toLower();
+                const QString action = body.value(QStringLiteral("action")).toString().trimmed().toLower();
+                static const QRegularExpression domainRe(QStringLiteral("^[a-z_]+$"));
+                static const QRegularExpression entityRe(QStringLiteral("^[a-z0-9_.]*$"));
+                if (!domainRe.match(domain).hasMatch() || !entityRe.match(entity).hasMatch() ||
+                    (action != QStringLiteral("on") && action != QStringLiteral("off"))) {
+                    return {400, {{QStringLiteral("error"), QStringLiteral("bad smart-home request")}}};
+                }
+                runSmartHomeAction(domain, entity, action);
+                return {200,
+                        {{QStringLiteral("ok"), true},
+                         {QStringLiteral("configured"),
+                          !qEnvironmentVariable("CODEBEAT_HA_URL").trimmed().isEmpty()}}};
             }
             if (method == QStringLiteral("POST") && path == QStringLiteral("/api/ring")) {
                 phoneRingPending_ = true;
@@ -7954,12 +8025,14 @@ void MainWindow::startSyncServer() {
             }
             const QString promptText = text.trimmed();
             const QString convModel = existing != nullptr ? existing->model : QString{};
+            const QString autoModel = convModel.isEmpty() ? pickAutoModel(promptText) : QString{};
             QPointer<MainWindow> self(this);
-            auto future = QtConcurrent::run([self, history, promptText, convModel, convId, respond]() {
+            auto future = QtConcurrent::run([self, history, promptText, convModel, autoModel, convId, respond]() {
                 if (!self) {
                     return;
                 }
-                self->model_router_.setOllamaModel(convModel.isEmpty() ? self->ollama_model_ : convModel);
+                self->model_router_.setOllamaModel(!convModel.isEmpty() ? convModel
+                                              : (!autoModel.isEmpty() ? autoModel : self->ollama_model_));
                 QString reply = self->model_router_.chatWithTools(
                     promptText, history, {}, codebeat::ai::ModelRouter::TokenCallback{},
                     [](const codebeat::ai::ModelRouter::ToolCall&) { return QString{}; });
@@ -8529,6 +8602,173 @@ QString MainWindow::voiceAuditLogTail(int maxLines) const {
 
 QList<codebeat::ai::ModelRouter::ModelEntry> MainWindow::aiModelEntries() const {
     return model_router_.modelEntries();
+}
+
+QString MainWindow::pickAutoModel(const QString& prompt) {
+    if (qEnvironmentVariable("CODEBEAT_AUTO_MODEL").trimmed() == QStringLiteral("0")) {
+        return {};
+    }
+    const QString lower = prompt.toLower();
+    static const QStringList codeKeys = {
+        QStringLiteral("code"), QStringLiteral("compile"), QStringLiteral("debug"),
+        QStringLiteral("bug"), QStringLiteral("fix the"), QStringLiteral("function"),
+        QStringLiteral("class "), QStringLiteral("method"), QStringLiteral("script"),
+        QStringLiteral("python"), QStringLiteral("c++"), QStringLiteral("java"),
+        QStringLiteral("sql"), QStringLiteral("regex"), QStringLiteral("docker"),
+        QStringLiteral("stack trace"), QStringLiteral("build error"), QStringLiteral("segfault"),
+        QStringLiteral("refactor"), QStringLiteral("unit test")};
+    bool codeLike = false;
+    for (const QString& key : codeKeys) {
+        if (lower.contains(key)) {
+            codeLike = true;
+            break;
+        }
+    }
+    const QString wanted = codeLike ? QStringLiteral("Coding")
+                             : (prompt.trimmed().size() < 40 ? QStringLiteral("Fast") : QString{});
+    if (wanted.isEmpty()) {
+        return {};
+    }
+    for (const auto& entry : aiModelEntries()) {
+        if (entry.label == wanted && entry.available && !entry.model.trimmed().isEmpty()) {
+            return entry.model;
+        }
+    }
+    return {};
+}
+
+void MainWindow::runSmartHomeAction(const QString& domain, const QString& entityId,
+                                    const QString& action) {
+    const QString base = qEnvironmentVariable("CODEBEAT_HA_URL").trimmed();
+    const QString token = qEnvironmentVariable("CODEBEAT_HA_TOKEN").trimmed();
+    if (base.isEmpty()) {
+        pushNotification(QStringLiteral("Smart home not configured, Sir. Set CODEBEAT_HA_URL in .env"));
+        return;
+    }
+    const QString verb = action == QStringLiteral("on") ? QStringLiteral("turn_on")
+                                                        : QStringLiteral("turn_off");
+    QPointer<MainWindow> self(this);
+    auto future = QtConcurrent::run([self, base, token, domain, entityId, verb, action]() {
+        if (!self) {
+            return;
+        }
+        QJsonObject payload;
+        if (!entityId.isEmpty()) {
+            payload.insert(QStringLiteral("entity_id"), entityId);
+        }
+        QProcess proc;
+        proc.start(QStringLiteral("curl"),
+                   {QStringLiteral("-s"), QStringLiteral("-m"), QStringLiteral("15"),
+                    QStringLiteral("-w"), QStringLiteral("\n%{http_code}"),
+                    QStringLiteral("-X"), QStringLiteral("POST"),
+                    base + QStringLiteral("/api/services/") + domain + QLatin1Char('/') + verb,
+                    QStringLiteral("-H"),
+                    QStringLiteral("Authorization: Bearer ") + token,
+                    QStringLiteral("-H"), QStringLiteral("Content-Type: application/json"),
+                    QStringLiteral("-d"),
+                    QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact))});
+        bool ok = false;
+        QString httpCode;
+        if (proc.waitForStarted(5000) && proc.waitForFinished(20000)) {
+            const QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+            httpCode = out.section(QLatin1Char('\n'), -1).trimmed();
+            ok = proc.exitCode() == 0 && (httpCode == QStringLiteral("200") ||
+                                          httpCode == QStringLiteral("201") ||
+                                          httpCode == QStringLiteral("204"));
+        }
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, domain, entityId, action, ok, httpCode]() {
+                if (!self) {
+                    return;
+                }
+                const QString what = entityId.isEmpty() ? domain : entityId;
+                self->pushNotification(ok ? QStringLiteral("Smart home: %1 %2, Sir").arg(what, action)
+                                          : QStringLiteral("Smart home action failed (HTTP %1), Sir")
+                                                .arg(httpCode.isEmpty() ? QStringLiteral("?") : httpCode));
+                if (ok) {
+                    self->speakText(QStringLiteral("%1 %2, Sir").arg(what, action));
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    (void)future;
+}
+
+void MainWindow::runProjectTests() {
+    const QString root = codebeatRootDir();
+    QString program;
+    QStringList args;
+    QString what;
+    if (QFileInfo::exists(root + QStringLiteral("/build_gui/CMakeCache.txt"))) {
+        program = QStringLiteral("ctest");
+        args = {QStringLiteral("--test-dir"), root + QStringLiteral("/build_gui"),
+                QStringLiteral("--output-on-failure")};
+        what = QStringLiteral("ctest (build_gui)");
+    } else if (QFileInfo::exists(root + QStringLiteral("/pytest.ini")) ||
+               QDir(root).entryList({QStringLiteral("test_*.py")}).isEmpty() == false) {
+        program = resolvePythonBin();
+        args = {QStringLiteral("-m"), QStringLiteral("pytest"), QStringLiteral("-q")};
+        what = QStringLiteral("pytest");
+    } else if (QFileInfo::exists(root + QStringLiteral("/Cargo.toml"))) {
+        program = QStringLiteral("cargo");
+        args = {QStringLiteral("test")};
+        what = QStringLiteral("cargo test");
+    } else if (QFileInfo::exists(root + QStringLiteral("/package.json"))) {
+        program = QStringLiteral("npm");
+        args = {QStringLiteral("test")};
+        what = QStringLiteral("npm test");
+    } else if (QFileInfo::exists(root + QStringLiteral("/Makefile"))) {
+        program = QStringLiteral("make");
+        args = {QStringLiteral("test")};
+        what = QStringLiteral("make test");
+    }
+    if (program.isEmpty()) {
+        pushNotification(QStringLiteral("No test runner detected in this project, Sir"));
+        return;
+    }
+    pushNotification(QStringLiteral("Running tests (%1)…").arg(what));
+    QPointer<MainWindow> self(this);
+    auto future = QtConcurrent::run([self, root, program, args, what]() {
+        if (!self) {
+            return;
+        }
+        QProcess proc;
+        proc.setWorkingDirectory(root);
+        proc.start(program, args);
+        const bool finished = proc.waitForStarted(5000) && proc.waitForFinished(600000);
+        QString out;
+        if (finished) {
+            out = QString::fromUtf8(proc.readAllStandardOutput()) +
+                  QString::fromUtf8(proc.readAllStandardError());
+        }
+        const int exitCode = finished ? proc.exitCode() : -1;
+        if (!out.isEmpty()) {
+            QDir().mkpath(root + QStringLiteral("/data/processed"));
+            QFile f(root + QStringLiteral("/data/processed/last_test_output.txt"));
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                f.write(out.toUtf8());
+                f.close();
+            }
+        }
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, what, exitCode, out]() {
+                if (!self) {
+                    return;
+                }
+                const bool pass = exitCode == 0;
+                self->pushNotification(pass ? QStringLiteral("Tests passed (%1), Sir").arg(what)
+                                            : QStringLiteral("Tests FAILED (%1, exit %2), Sir — full output in data/processed/last_test_output.txt")
+                                                  .arg(what)
+                                                  .arg(exitCode));
+                self->speakText(pass ? QStringLiteral("All tests pass, Sir")
+                                     : QStringLiteral("Tests failed, Sir. Details are in notifications."));
+                (void)out;
+            },
+            Qt::QueuedConnection);
+    });
+    (void)future;
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {

@@ -497,6 +497,50 @@ ApplicationWindow {
                         radius: 12
                         color: "#0d1420"
                         border.color: "#1e2a3a"
+                        implicitHeight: haCol.implicitHeight + 24
+                        Column {
+                            id: haCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+                            Label {
+                                text: "SMART HOME"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Button {
+                                    text: "💡 Lights On"
+                                    Layout.fillWidth: true
+                                    enabled: client.statusData.haConfigured === true
+                                    onClicked: client.smartHome("light", "", "on")
+                                }
+                                Button {
+                                    text: "🌙 Lights Off"
+                                    Layout.fillWidth: true
+                                    enabled: client.statusData.haConfigured === true
+                                    onClicked: client.smartHome("light", "", "off")
+                                }
+                            }
+                            Label {
+                                text: "Set CODEBEAT_HA_URL on the PC to enable (Home Assistant)."
+                                color: "#64748b"
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                                width: parent.width
+                                visible: client.statusData.haConfigured !== true
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
                         implicitHeight: fileCol.implicitHeight + 24
                         Column {
                             id: fileCol
