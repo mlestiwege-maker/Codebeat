@@ -155,7 +155,17 @@ void CompanionClient::onDiscoveryDatagram() {
             continue;
         }
         const QString discovered = QStringLiteral("http://%1:%2").arg(sender.toString()).arg(port);
-        if (discovered != pcUrl_) {
+        // Never overwrite a manually-set Tailscale (100.64.0.0/10) address:
+        // it is the deliberate remote endpoint and works from anywhere,
+        // whereas LAN discovery is only an optimisation for the default case.
+        bool isTailnet = false;
+        const QStringList octets = QUrl(pcUrl_).host().split(QLatin1Char('.'));
+        if (octets.size() == 4 && octets.at(0) == QStringLiteral("100")) {
+            bool ok = false;
+            const int second = octets.at(1).toInt(&ok);
+            isTailnet = ok && second >= 64 && second <= 127;
+        }
+        if (!isTailnet && discovered != pcUrl_) {
             setPcUrl(discovered);
             setStatus(QStringLiteral("Found Codebeat on this network: %1").arg(discovered));
         }

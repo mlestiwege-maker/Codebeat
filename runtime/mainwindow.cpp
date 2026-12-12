@@ -7491,7 +7491,19 @@ void MainWindow::refreshSettingsPickers() {
         const int portVal = qEnvironmentVariableIntValue("CODEBEAT_SYNC_PORT");
         const int shownPort = syncServer_ != nullptr && syncServer_->isListening() ? syncServer_->port()
             : (portVal > 0 ? portVal : 8765);
-        settingsPage_->setSyncInfo(QStringLiteral("%1:%2").arg(lanAddr).arg(shownPort), ensureSyncToken());
+        QString addrText = QStringLiteral("%1:%2").arg(lanAddr).arg(shownPort);
+        {
+            QProcess ts;
+            ts.start(QStringLiteral("tailscale"),
+                     {QStringLiteral("ip"), QStringLiteral("-4")});
+            if (ts.waitForStarted(500) && ts.waitForFinished(2000)) {
+                const QString tip = QString::fromUtf8(ts.readAllStandardOutput()).trimmed();
+                if (!tip.isEmpty()) {
+                    addrText += QStringLiteral("  •  Tailscale %1:%2").arg(tip).arg(shownPort);
+                }
+            }
+        }
+        settingsPage_->setSyncInfo(addrText, ensureSyncToken());
         settingsPage_->setSyncEnabled(qEnvironmentVariable("CODEBEAT_SYNC_ENABLED").trimmed() != QStringLiteral("0"));
         settingsPage_->setFocusMode(focusMode_);
     }
