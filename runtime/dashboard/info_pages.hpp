@@ -63,6 +63,7 @@ public:
     void setSemanticStatus(const QString& text, bool busy = false);
     void setSyncInfo(const QString& address, const QString& token);
     void setSyncEnabled(bool enabled);
+    void setFocusMode(bool enabled);
 
 signals:
     void autoRefreshToggled(bool enabled);
@@ -80,6 +81,7 @@ signals:
     void setupWizardRequested();
     void worklogToggled(bool enabled);
     void syncToggled(bool enabled);
+    void focusToggled(bool enabled);
     void semanticPullRequested();
 
 private:
@@ -99,6 +101,7 @@ private:
     QSpinBox* ttsRateSpin_{nullptr};
     QLabel* semanticStatusLabel_{nullptr};
     class ToggleSwitch* syncToggle_{nullptr};
+    class ToggleSwitch* focusToggle_{nullptr};
     QLabel* syncAddrLabel_{nullptr};
     QLineEdit* syncTokenEdit_{nullptr};
     QPushButton* semanticRebuildBtn_{nullptr};

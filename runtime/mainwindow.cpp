@@ -4288,6 +4288,19 @@ QString MainWindow::tryHandleSystemTask(const QString& text, bool& handled) {
         return "Continuous listening is now OFF.";
     }
 
+    if (lowered == "focus on" || lowered == "focus mode on" || lowered == "do not disturb" ||
+        lowered == "dnd on") {
+        handled = true;
+        setFocusModeEnabled(true);
+        return "Focus mode on, Sir. I'll hold notifications until you turn it off.";
+    }
+
+    if (lowered == "focus off" || lowered == "focus mode off" || lowered == "dnd off") {
+        handled = true;
+        setFocusModeEnabled(false);
+        return "Focus mode off, Sir.";
+    }
+
     if (lowered == "stop listening" || lowered == "go to sleep" || lowered == "quiet mode" || lowered == "never mind") {
         handled = true;
         if (activeVoiceProcess_ && activeVoiceProcess_->state() == QProcess::Running) {
@@ -5522,6 +5535,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     if (qEnvironmentVariable("CODEBEAT_SYNC_ENABLED").trimmed() != QStringLiteral("0")) {
         startSyncServer();
     }
+    focusMode_ = qEnvironmentVariable("CODEBEAT_FOCUS_MODE").trimmed() == QStringLiteral("1");
+    lastUserActivitySecs_ = QDateTime::currentSecsSinceEpoch();
+    briefingTimer_ = new QTimer(this);
+    briefingTimer_->setInterval(30000);
+    QObject::connect(briefingTimer_, &QTimer::timeout, this, &MainWindow::checkScheduledBriefings);
+    briefingTimer_->start();
     QTimer::singleShot(30000, this, [this]() {
         if (!QFileInfo::exists(codebeatRootDir() + "/data/processed/semantic_index.json")) {
             rebuildSemanticIndex();
@@ -7281,6 +7300,9 @@ QObject::connect(navSidebar_, &NavSidebar::newChatRequested, this, [this]() {
         pushNotification(QStringLiteral("Phone companion server ") + (on ? QStringLiteral("enabled") : QStringLiteral("disabled")));
         refreshSettingsPickers();
     });
+    QObject::connect(settingsPage_, &SettingsPage::focusToggled, this, [this](bool on) {
+        setFocusModeEnabled(on);
+    });
     QObject::connect(settingsPage_, &SettingsPage::themeSceneChanged, this, [this](const QString& key) {
         const int idx = key == QStringLiteral("day") ? 1
             : key == QStringLiteral("night") ? 2
@@ -7417,6 +7439,7 @@ void MainWindow::refreshSettingsPickers() {
             : (portVal > 0 ? portVal : 8765);
         settingsPage_->setSyncInfo(QStringLiteral("%1:%2").arg(lanAddr).arg(shownPort), ensureSyncToken());
         settingsPage_->setSyncEnabled(qEnvironmentVariable("CODEBEAT_SYNC_ENABLED").trimmed() != QStringLiteral("0"));
+        settingsPage_->setFocusMode(focusMode_);
     }
 
     auto* ollamaProc = new QProcess(this);
@@ -8381,6 +8404,66 @@ QStringList MainWindow::recentHeardCommands(int max) const {
     return out;
 }
 
+void MainWindow::setFocusModeEnabled(bool enabled) {
+    if (enabled == focusMode_) {
+        if (settingsPage_ != nullptr) {
+            settingsPage_->setFocusMode(enabled);
+        }
+        return;
+    }
+    focusMode_ = enabled;
+    persistEnvValue(QStringLiteral("CODEBEAT_FOCUS_MODE"),
+                    enabled ? QStringLiteral("1") : QStringLiteral("0"));
+    if (settingsPage_ != nullptr) {
+        settingsPage_->setFocusMode(enabled);
+    }
+    if (!enabled && queuedFocusNotifications_ > 0) {
+        const int held = queuedFocusNotifications_;
+        queuedFocusNotifications_ = 0;
+        pushNotification(QStringLiteral("Focus mode off, Sir. %1 notification(s) arrived while you were focusing.")
+                             .arg(held));
+    } else if (!enabled) {
+        queuedFocusNotifications_ = 0;
+    }
+}
+
+void MainWindow::checkScheduledBriefings() {
+    const QString slotSpec = qEnvironmentVariable("CODEBEAT_BRIEFING_TIMES").trimmed();
+    const QStringList slotList =
+        slotSpec.isEmpty() ? QStringList{QStringLiteral("08:00"), QStringLiteral("20:00")}
+                           : slotSpec.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    const QDateTime now = QDateTime::currentDateTime();
+    for (const QString& raw : slotList) {
+        const QTime at = QTime::fromString(raw.trimmed(), QStringLiteral("HH:mm"));
+        if (!at.isValid()) {
+            continue;
+        }
+        const QDateTime slotAt(QDate::currentDate(), at);
+        const qint64 delta = slotAt.secsTo(now);
+        if (delta < 0 || delta > 120) {
+            continue;
+        }
+        const QString key = now.date().toString(QStringLiteral("yyyy-MM-dd")) + QLatin1Char(' ') +
+                            at.toString(QStringLiteral("HH:mm"));
+        if (firedBriefingSlots_.contains(key)) {
+            continue;
+        }
+        firedBriefingSlots_.append(key);
+        while (firedBriefingSlots_.size() > 40) {
+            firedBriefingSlots_.removeFirst();
+        }
+        const QString briefing = morningBriefingText();
+        const bool idleLong = lastUserActivitySecs_ > 0 &&
+                              (now.toSecsSinceEpoch() - lastUserActivitySecs_ > 15 * 60);
+        pushNotification(idleLong
+                             ? QStringLiteral("Briefing (silent, you seem away): %1").arg(briefing)
+                             : briefing);
+        if (!idleLong) {
+            speakText(briefing);
+        }
+    }
+}
+
 void MainWindow::pushNotification(const QString& text) {
     notifications_.push_back(QDateTime::currentDateTime().toString("HH:mm") + "  " + text);
     while (notifications_.size() > 30) {
@@ -8388,6 +8471,11 @@ void MainWindow::pushNotification(const QString& text) {
         if (notificationsReadMark_ > 0) {
             --notificationsReadMark_;
         }
+    }
+    if (focusMode_) {
+        // Recorded in history, but held silently: no unread badge bump.
+        ++queuedFocusNotifications_;
+        notificationsReadMark_ = static_cast<int>(notifications_.size());
     }
     if (navSidebar_ != nullptr) {
         const int unread = static_cast<int>(notifications_.size()) - notificationsReadMark_;
@@ -8459,6 +8547,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::onSend() {
+    lastUserActivitySecs_ = QDateTime::currentSecsSinceEpoch();
     const auto text = input_->toPlainText().trimmed();
     if (text.isEmpty()) {
         return;

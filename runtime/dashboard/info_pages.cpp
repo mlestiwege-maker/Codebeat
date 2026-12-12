@@ -151,6 +151,7 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
     standbyToggle_ = addToggleRow("Voice standby listening", "Listen for the \"Codebeat\" wake word");
     worklogToggle_ = addToggleRow("Screen worklog", "Journal active window + screen text every 5 min (local only, off by default)");
     syncToggle_ = addToggleRow("Phone companion server", "Serve chat sync for the Android app on your local network");
+    focusToggle_ = addToggleRow("Focus mode", "Hold notification badges while focusing (history still recorded)");
 
 
     // --- Full settings groups (model / mic / whisper / TTS), persisted to .env ---
@@ -376,6 +377,8 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
                       [this](bool checked) { emit worklogToggled(checked); });
     QObject::connect(syncToggle_, &ToggleSwitch::toggled, this,
                       [this](bool checked) { emit syncToggled(checked); });
+    QObject::connect(focusToggle_, &ToggleSwitch::toggled, this,
+                      [this](bool checked) { emit focusToggled(checked); });
 }
 
 void SettingsPage::setConfigSummary(const QString& text) {
@@ -496,5 +499,12 @@ void SettingsPage::setSyncEnabled(bool enabled) {
     if (syncToggle_ != nullptr) {
         const QSignalBlocker blocker(syncToggle_);
         syncToggle_->setChecked(enabled);
+    }
+}
+
+void SettingsPage::setFocusMode(bool enabled) {
+    if (focusToggle_ != nullptr) {
+        const QSignalBlocker blocker(focusToggle_);
+        focusToggle_->setChecked(enabled);
     }
 }

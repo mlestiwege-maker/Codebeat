@@ -104,6 +104,9 @@ public:
     // proactive nudges all funnel through pushNotification() so the panel
     // (and the nav sidebar's unread badge) reflect what Codebeat actually did.
     void pushNotification(const QString& text);
+    void setFocusModeEnabled(bool enabled);
+    bool focusModeEnabled() const { return focusMode_; }
+    void checkScheduledBriefings();
     QStringList recentNotifications(int max = 8) const;
     void markNotificationsRead();
     QString safetySummary();
@@ -423,6 +426,11 @@ private:
     bool phoneCharging_{false};
     QString phoneModel_;
     bool phoneRingPending_{false};
+    bool focusMode_{false};
+    qint64 lastUserActivitySecs_{0};
+    int queuedFocusNotifications_{0};
+    QTimer* briefingTimer_{nullptr};
+    QStringList firedBriefingSlots_;
     bool setupWizardShown_{false};
     WorkflowsPanel* workflowsPanel_{nullptr};
     WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};
