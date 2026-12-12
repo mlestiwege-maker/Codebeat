@@ -31,6 +31,7 @@ class CompanionClient final : public QObject {
     Q_PROPERTY(QVariantMap statusData READ statusData NOTIFY statusDataChanged)
     Q_PROPERTY(bool standbyEnabled READ standbyEnabled NOTIFY standbyEnabledChanged)
     Q_PROPERTY(bool speakReplies READ speakReplies WRITE setSpeakReplies NOTIFY speakRepliesChanged)
+    Q_PROPERTY(QString phoneBatteryText READ phoneBatteryText NOTIFY phoneBatteryTextChanged)
     Q_PROPERTY(bool supportsAudio READ supportsAudio CONSTANT)
 
 public:
@@ -52,6 +53,7 @@ public:
     bool standbyEnabled() const { return standbyEnabled_; }
     bool speakReplies() const { return speakReplies_; }
     void setSpeakReplies(bool on);
+    QString phoneBatteryText() const { return phoneBatteryText_; }
     bool supportsAudio() const {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
         return true;
@@ -70,6 +72,10 @@ public:
     Q_INVOKABLE void refreshStatus();
     Q_INVOKABLE void setStandby(bool enabled);
     Q_INVOKABLE void speakText(const QString& text);
+    Q_INVOKABLE void pushClipboard();
+    Q_INVOKABLE void pullClipboard();
+    Q_INVOKABLE void lockPc();
+    Q_INVOKABLE void mediaAction(const QString& action);
 
 signals:
     void pcUrlChanged();
@@ -84,10 +90,14 @@ signals:
     void statusDataChanged();
     void standbyEnabledChanged();
     void speakRepliesChanged();
+    void phoneBatteryTextChanged();
     void conversationOpened();
 
 private:
     void beginRecording();
+    void fetchStatus();
+    void reportPhoneStatus();
+    int readBatteryLevel(bool* chargingOut);
     void setBusy(bool busy);
     void setStatus(const QString& text);
     void setConnected(bool connected);
@@ -110,6 +120,7 @@ private:
     QVariantMap statusData_;
     bool standbyEnabled_{false};
     bool speakReplies_{false};
+    QString phoneBatteryText_;
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
     QMediaRecorder* recorder_{nullptr};

@@ -346,6 +346,103 @@ ApplicationWindow {
                         }
                     }
 
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
+                        implicitHeight: clipCol.implicitHeight + 24
+                        Column {
+                            id: clipCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+                            Label {
+                                text: "PHONE ↔ PC"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            Label {
+                                text: "Phone battery: " + (client.phoneBatteryText ? client.phoneBatteryText : "—")
+                                color: "#e6edf3"
+                                width: parent.width
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Button {
+                                    text: "⧉  Copy → PC"
+                                    Layout.fillWidth: true
+                                    onClicked: client.pushClipboard()
+                                }
+                                Button {
+                                    text: "⧉  PC → Phone"
+                                    Layout.fillWidth: true
+                                    onClicked: client.pullClipboard()
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
+                        implicitHeight: pwrCol.implicitHeight + 24
+                        Column {
+                            id: pwrCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+                            Label {
+                                text: "PC CONTROL"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Button {
+                                    text: "🔒  Lock PC"
+                                    Layout.fillWidth: true
+                                    onClicked: client.lockPc()
+                                }
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                RoundButton {
+                                    text: "⏮"
+                                    Layout.fillWidth: true
+                                    onClicked: client.mediaAction("prev")
+                                }
+                                RoundButton {
+                                    text: "▶⏸"
+                                    Layout.fillWidth: true
+                                    onClicked: client.mediaAction("playpause")
+                                }
+                                RoundButton {
+                                    text: "⏭"
+                                    Layout.fillWidth: true
+                                    onClicked: client.mediaAction("next")
+                                }
+                                RoundButton {
+                                    text: "🔉−"
+                                    Layout.fillWidth: true
+                                    onClicked: client.mediaAction("voldn")
+                                }
+                                RoundButton {
+                                    text: "🔉+"
+                                    Layout.fillWidth: true
+                                    onClicked: client.mediaAction("volup")
+                                }
+                            }
+                        }
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 8

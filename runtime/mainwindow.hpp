@@ -419,6 +419,9 @@ private:
     SetupWizard* setupWizard_{nullptr};
     PhoneSyncServer* syncServer_{nullptr};
     QString syncToken_;
+    int phoneBatteryLevel_{-1};
+    bool phoneCharging_{false};
+    QString phoneModel_;
     bool setupWizardShown_{false};
     WorkflowsPanel* workflowsPanel_{nullptr};
     WorkflowBuilderPanel* workflowBuilderPanel_{nullptr};

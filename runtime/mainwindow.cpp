@@ -7718,6 +7718,10 @@ void MainWindow::startSyncServer() {
                          {QStringLiteral("standby"), standby_listening_enabled_},
                          {QStringLiteral("worklog"), worklogEnabled_},
                          {QStringLiteral("reminders"), rems},
+                         {QStringLiteral("phone"),
+                          QJsonObject{{QStringLiteral("battery"), phoneBatteryLevel_},
+                                      {QStringLiteral("charging"), phoneCharging_},
+                                      {QStringLiteral("model"), phoneModel_}}},
                          {QStringLiteral("port"), syncServer_ != nullptr ? static_cast<int>(syncServer_->port()) : 8765}}};
             }
             if (method == QStringLiteral("POST") && path == QStringLiteral("/api/standby")) {
@@ -7726,6 +7730,78 @@ void MainWindow::startSyncServer() {
                 return {200,
                         {{QStringLiteral("ok"), true},
                          {QStringLiteral("standby"), standby_listening_enabled_}}};
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/phone-status")) {
+                phoneBatteryLevel_ = body.value(QStringLiteral("battery")).toInt(-1);
+                phoneCharging_ = body.value(QStringLiteral("charging")).toBool(false);
+                phoneModel_ = body.value(QStringLiteral("model")).toString();
+                return {200, {{QStringLiteral("ok"), true}}};
+            }
+            if (path == QStringLiteral("/api/clipboard")) {
+                if (method == QStringLiteral("GET")) {
+                    return {200, {{QStringLiteral("text"), QGuiApplication::clipboard()->text()}}};
+                }
+                if (method == QStringLiteral("POST")) {
+                    const QString t = body.value(QStringLiteral("text")).toString();
+                    if (!t.isEmpty()) {
+                        QGuiApplication::clipboard()->setText(t);
+                    }
+                    return {200,
+                            {{QStringLiteral("ok"), true}, {QStringLiteral("length"), t.size()}}};
+                }
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/power")) {
+                if (body.value(QStringLiteral("action")).toString() == QStringLiteral("lock")) {
+                    const bool started =
+                        QProcess::startDetached(QStringLiteral("loginctl"),
+                                                {QStringLiteral("lock-session")}) ||
+                        QProcess::startDetached(
+                            QStringLiteral("gdbus"),
+                            {QStringLiteral("call"), QStringLiteral("--session"),
+                             QStringLiteral("--dest"), QStringLiteral("org.gnome.SessionManager"),
+                             QStringLiteral("--object-path"),
+                             QStringLiteral("/org/gnome/SessionManager"),
+                             QStringLiteral("--method"),
+                             QStringLiteral("org.gnome.SessionManager.Lock")}) ||
+                        QProcess::startDetached(QStringLiteral("xdg-screensaver"),
+                                                {QStringLiteral("lock")});
+                    if (started) {
+                        pushNotification(QStringLiteral("Phone locked the PC, Sir"));
+                    }
+                    return {200,
+                            {{QStringLiteral("ok"), started}, {QStringLiteral("action"), QStringLiteral("lock")}}};
+                }
+                return {400, {{QStringLiteral("error"), QStringLiteral("unknown power action")}}};
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/media")) {
+                const QString a = body.value(QStringLiteral("action")).toString();
+                bool ok = false;
+                if (a == QStringLiteral("volup")) {
+                    ok = QProcess::startDetached(QStringLiteral("pactl"),
+                                                 {QStringLiteral("set-sink-volume"),
+                                                  QStringLiteral("@DEFAULT_SINK@"),
+                                                  QStringLiteral("+5%")});
+                } else if (a == QStringLiteral("voldn")) {
+                    ok = QProcess::startDetached(QStringLiteral("pactl"),
+                                                 {QStringLiteral("set-sink-volume"),
+                                                  QStringLiteral("@DEFAULT_SINK@"),
+                                                  QStringLiteral("-5%")});
+                } else if (a == QStringLiteral("mute")) {
+                    ok = QProcess::startDetached(QStringLiteral("pactl"),
+                                                 {QStringLiteral("set-sink-mute"),
+                                                  QStringLiteral("@DEFAULT_SINK@"),
+                                                  QStringLiteral("toggle")});
+                } else if (a == QStringLiteral("playpause")) {
+                    ok = QProcess::startDetached(QStringLiteral("xdotool"),
+                                                 {QStringLiteral("key"), QStringLiteral("XF86AudioPlay")});
+                } else if (a == QStringLiteral("next")) {
+                    ok = QProcess::startDetached(QStringLiteral("xdotool"),
+                                                 {QStringLiteral("key"), QStringLiteral("XF86AudioNext")});
+                } else if (a == QStringLiteral("prev")) {
+                    ok = QProcess::startDetached(QStringLiteral("xdotool"),
+                                                 {QStringLiteral("key"), QStringLiteral("XF86AudioPrev")});
+                }
+                return {200, {{QStringLiteral("ok"), ok}, {QStringLiteral("action"), a}}};
             }
             if (method == QStringLiteral("GET") && path == prefix) {
                 QJsonArray arr;
@@ -8058,6 +8134,12 @@ QString MainWindow::morningBriefingText() {
 
     if (!batteryCacheText_.isEmpty()) {
         parts.append(batteryCacheText_);
+    }
+
+    if (phoneBatteryLevel_ >= 0) {
+        parts.append(QStringLiteral("Phone battery: %1% (%2)")
+                         .arg(phoneBatteryLevel_)
+                         .arg(phoneCharging_ ? QStringLiteral("charging") : QStringLiteral("not charging")));
     }
 
     ensureChatStoreLoaded();

@@ -1,15 +1,24 @@
 #include "companion_client.hpp"
 
+#include <QClipboard>
 #include <QFile>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QTextDocument>
 #include <QTimer>
 #include <QUrl>
+
+#if defined(Q_OS_ANDROID)
+#include <QJniObject>
+// QNativeInterface::QAndroidApplication comes in via <QCoreApplication>'s
+// qcoreapplication_platform.h include.
+#endif
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
 #include <QAudioOutput>
@@ -377,7 +386,77 @@ void CompanionClient::sendMessage(const QString& text) {
     });
 }
 
+int CompanionClient::readBatteryLevel(bool* chargingOut) {
+    if (chargingOut != nullptr) {
+        *chargingOut = false;
+    }
+#if defined(Q_OS_ANDROID)
+    // BatteryManager via JNI: capacity property (4) + sticky BATTERY_CHANGED
+    // intent for charging state (status 2=charging, 5=full).
+    const QJniObject ctx = QNativeInterface::QAndroidApplication::context();
+    if (!ctx.isValid()) {
+        return -1;
+    }
+    int level = -1;
+    const QJniObject bm = ctx.callObjectMethod(
+        "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;",
+        QJniObject::fromString(QStringLiteral("batterymanager")).object());
+    if (bm.isValid()) {
+        level = bm.callMethod<jint>("getIntProperty", "(I)I", 4);
+    }
+    const QJniObject filter("android/content/IntentFilter", "(Ljava/lang/String;)V",
+                            QJniObject::fromString(QStringLiteral("android.intent.action.BATTERY_CHANGED")).object());
+    const QJniObject intent = ctx.callObjectMethod(
+        "registerReceiver",
+        "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+        static_cast<jobject>(nullptr), filter.object());
+    if (intent.isValid() && chargingOut != nullptr) {
+        const jint status = intent.callMethod<jint>(
+            "getIntExtra", "(Ljava/lang/String;I)I",
+            QJniObject::fromString(QStringLiteral("status")).object(), -1);
+        *chargingOut = (status == 2 || status == 5);
+    }
+    if (level < 0 || level > 100) {
+        level = -1;
+    }
+    return level;
+#else
+    Q_UNUSED(chargingOut);
+    return -1;
+#endif
+}
+
+void CompanionClient::reportPhoneStatus() {
+    if (!connected_) {
+        return;
+    }
+    bool charging = false;
+    const int level = readBatteryLevel(&charging);
+    const QString text = level >= 0
+        ? QStringLiteral("%1% • %2").arg(level).arg(charging ? QStringLiteral("charging")
+                                                            : QStringLiteral("not charging"))
+        : QStringLiteral("unknown");
+    if (text != phoneBatteryText_) {
+        phoneBatteryText_ = text;
+        emit phoneBatteryTextChanged();
+    }
+    const QJsonObject body{{QStringLiteral("battery"), level},
+                           {QStringLiteral("charging"), charging},
+                           {QStringLiteral("model"), QSysInfo::prettyProductName()}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/phone-status")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        reply->deleteLater();
+        fetchStatus();
+    });
+}
+
 void CompanionClient::refreshStatus() {
+    reportPhoneStatus();
+}
+
+void CompanionClient::fetchStatus() {
     if (!connected_) {
         return;
     }
@@ -471,6 +550,85 @@ void CompanionClient::speakText(const QString& text) {
 #else
     setStatus(QStringLiteral("Speech output is not available in this build"));
 #endif
+}
+
+void CompanionClient::pushClipboard() {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    const QString text = QGuiApplication::clipboard()->text().trimmed();
+    if (text.isEmpty()) {
+        setStatus(QStringLiteral("Clipboard is empty — copy something first"));
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("text"), text}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/clipboard")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code == 200) {
+            setStatus(QStringLiteral("✓ Clipboard sent to PC"));
+        } else {
+            fail(QStringLiteral("Clipboard sync failed (HTTP %1)").arg(code));
+        }
+    });
+}
+
+void CompanionClient::pullClipboard() {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/clipboard")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        const QString text = (err.error == QJsonParseError::NoError && doc.isObject())
+                                 ? doc.object().value(QStringLiteral("text")).toString()
+                                 : QString{};
+        if (code != 200 || text.isEmpty()) {
+            setStatus(QStringLiteral("PC clipboard is empty"));
+            return;
+        }
+        QGuiApplication::clipboard()->setText(text);
+        setStatus(QStringLiteral("✓ Copied from PC (%1 chars)").arg(text.size()));
+    });
+}
+
+void CompanionClient::lockPc() {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("action"), QStringLiteral("lock")}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/power")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        setStatus(code == 200 ? QStringLiteral("🔒 Locking PC…")
+                              : QStringLiteral("Lock failed (HTTP %1)").arg(code));
+    });
+}
+
+void CompanionClient::mediaAction(const QString& action) {
+    if (!connected_) {
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("action"), action}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/media")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [reply]() { reply->deleteLater(); });
 }
 
 void CompanionClient::recordAndTranscribe() {
