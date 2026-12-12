@@ -3,12 +3,39 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QFileInfo>
+#include <QIcon>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QLockFile>
 
 int main(int argc, char* argv[]) {
     QApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("codebeat"));
+    app.setDesktopFileName(QStringLiteral("codebeat"));
+    // Taskbar/window icon: the supplied artwork at the project root.
+    // (The launcher icon itself comes from the .desktop theme entry —
+    // scripts/install_desktop.sh. This covers Alt-Tab/title bars.)
+    {
+        QString dir = QCoreApplication::applicationDirPath();
+        for (int depth = 0; depth < 5 && !dir.isEmpty(); ++depth) {
+            const QString candidate = dir + QStringLiteral("/codebeat_icon.png");
+            if (QFileInfo::exists(candidate)) {
+                app.setWindowIcon(QIcon(candidate));
+                break;
+            }
+            dir = QFileInfo(dir).absolutePath();
+        }
+        if (app.windowIcon().isNull()) {
+            const QString envRoot = qEnvironmentVariable("CODEBEAT_ROOT").trimmed();
+            if (!envRoot.isEmpty()) {
+                const QString candidate = envRoot + QStringLiteral("/codebeat_icon.png");
+                if (QFileInfo::exists(candidate)) {
+                    app.setWindowIcon(QIcon(candidate));
+                }
+            }
+        }
+    }
 
     // Single-instance enforcement. Two Codebeat processes competing over
     // conversations.json silently clobbered each other's chat history

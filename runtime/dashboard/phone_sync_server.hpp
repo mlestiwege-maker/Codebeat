@@ -27,6 +27,9 @@ QT_END_NAMESPACE
 //   POST   /api/conversations/<id>/rename {title}
 //   POST   /api/chat                     {conversationId?, text}  (async reply)
 //   POST   /api/stt                      (raw WAV body) -> {text}
+//   GET    /api/status                   (dashboard snapshot for the phone hub)
+//   POST   /api/standby                  {enabled} -> {ok, standby}
+//   POST   /api/tts                      {text} -> audio/wav bytes
 class PhoneSyncServer final : public QObject {
     Q_OBJECT
 
@@ -40,11 +43,15 @@ public:
     // STT: invoked with WAV bytes; done(text) from any thread.
     using SttHandler = std::function<void(const QByteArray& wav,
                                           std::function<void(const QString&)> done)>;
+    // Binary (TTS audio out): invoked with text; done(audioBytes) from any
+    // thread. Empty bytes => synthesis unavailable (500 to the client).
+    using BinaryHandler = std::function<void(const QString& text,
+                                             std::function<void(const QByteArray&)> done)>;
 
     explicit PhoneSyncServer(QObject* parent = nullptr);
 
     void setToken(const QString& token) { token_ = token; }
-    void setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt);
+    void setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts = {});
 
     bool listen(quint16 port);
     void stop();
@@ -58,6 +65,7 @@ private:
     void routeRequest(QTcpSocket* socket, const QString& method, const QString& path,
                       const QHash<QString, QString>& headers, const QByteArray& body);
     void respondJson(QTcpSocket* socket, int status, const QJsonObject& obj);
+    void respondRaw(QTcpSocket* socket, int status, const QString& contentType, const QByteArray& body);
     bool authorized(const QString& path, const QHash<QString, QString>& headers) const;
 
     QTcpServer* server_{nullptr};
@@ -65,5 +73,6 @@ private:
     JsonHandler jsonHandler_;
     ChatHandler chatHandler_;
     SttHandler sttHandler_;
+    BinaryHandler ttsHandler_;
     QHash<QTcpSocket*, QByteArray> buffers_;
 };

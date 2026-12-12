@@ -14,7 +14,7 @@ ApplicationWindow {
     readonly property color panel: "#0d1420"
     readonly property color accent: "#22d3ee"
 
-    // --- Stack navigation (settings -> list -> chat) -------------------
+    // --- Stack navigation (settings -> home -> list -> chat) -----------
     function currentName() {
         return stack.currentItem ? stack.currentItem.objectName : "";
     }
@@ -22,19 +22,37 @@ ApplicationWindow {
         while (stack.depth > 1)
             stack.pop();
     }
-    function gotoList() {
+    function gotoHome() {
         while (stack.depth > 2)
             stack.pop();
         if (currentName() === "settings")
+            stack.push(homePage);
+    }
+    function gotoList() {
+        while (stack.depth > 3)
+            stack.pop();
+        if (currentName() === "settings")
+            stack.push(homePage);
+        if (currentName() === "home")
             stack.push(chatListPage);
     }
     function gotoChat() {
         if (currentName() === "settings")
+            stack.push(homePage);
+        if (currentName() === "home")
             stack.push(chatListPage);
-        while (stack.depth > 2)
+        while (stack.depth > 3)
             stack.pop();
         if (currentName() !== "chat")
             stack.push(chatPage);
+    }
+    function lastAssistantText() {
+        const msgs = client.messages;
+        for (let i = msgs.length - 1; i >= 0; --i) {
+            if (msgs[i].role === "assistant" && msgs[i].text)
+                return msgs[i].text;
+        }
+        return "";
     }
 
     header: ToolBar {
@@ -143,10 +161,10 @@ ApplicationWindow {
                     Layout.fillWidth: true
                 }
                 Button {
-                    text: "Open chats"
+                    text: "Continue"
                     visible: client.connected
                     Layout.fillWidth: true
-                    onClicked: gotoList()
+                    onClicked: gotoHome()
                 }
                 Item { Layout.fillHeight: true }
             }
@@ -154,6 +172,210 @@ ApplicationWindow {
                 if (visible) {
                     pcField.text = client.pcUrl;
                     tokenField.text = client.token;
+                }
+            }
+        }
+    }
+
+    Component {
+        id: homePage
+        Page {
+            objectName: "home"
+            background: Rectangle { color: window.bg }
+            onVisibleChanged: {
+                if (visible)
+                    client.refreshStatus();
+            }
+            ScrollView {
+                id: homeScroll
+                anchors.fill: parent
+                clip: true
+                ColumnLayout {
+                    // availableWidth (viewport), NOT parent.width: inside a
+                    // Flickable the latter grows to the content's implicit
+                    // width and the page overflows off the right edge.
+                    width: homeScroll.availableWidth - 28
+                    x: 14
+                    y: 14
+                    spacing: 12
+
+                    Label {
+                        text: client.statusData.greeting ? client.statusData.greeting : "Codebeat"
+                        color: "#e8f6ff"
+                        font.pixelSize: 24
+                        font.bold: true
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        text: client.statusData.briefing ? client.statusData.briefing : ""
+                        color: "#7e93ad"
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
+                        implicitHeight: aiCol.implicitHeight + 24
+                        Column {
+                            id: aiCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 6
+                            Label {
+                                text: "AI ON YOUR PC"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            Label {
+                                text: (client.statusData.model ? client.statusData.model : "—") +
+                                      (client.statusData.ollamaEnabled ? "  •  Ollama on" : "  •  Ollama off")
+                                color: "#e6edf3"
+                                font.pixelSize: 16
+                                elide: Text.ElideRight
+                                width: parent.width
+                            }
+                            Label {
+                                text: (client.statusData.conversations !== undefined ? client.statusData.conversations : "—") +
+                                      " conversations  •  " +
+                                      (client.statusData.pinned !== undefined ? client.statusData.pinned : "—") +
+                                      " pinned"
+                                color: "#7e93ad"
+                                width: parent.width
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
+                        implicitHeight: remCol.implicitHeight + 24
+                        Column {
+                            id: remCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 6
+                            Label {
+                                text: "UPCOMING REMINDERS"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            Label {
+                                text: "No upcoming reminders"
+                                color: "#7e93ad"
+                                visible: !client.statusData.reminders || client.statusData.reminders.length === 0
+                            }
+                            Repeater {
+                                model: client.statusData.reminders ? client.statusData.reminders : []
+                                Label {
+                                    text: "•  " + modelData.text + "  —  " + modelData.when
+                                    color: "#e6edf3"
+                                    wrapMode: Text.Wrap
+                                    width: remCol.width
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        radius: 12
+                        color: "#0d1420"
+                        border.color: "#1e2a3a"
+                        implicitHeight: ctlCol.implicitHeight + 24
+                        Column {
+                            id: ctlCol
+                            anchors.fill: parent
+                            anchors.margins: 12
+                            spacing: 8
+                            Label {
+                                text: "VOICE"
+                                color: window.accent
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Label {
+                                    text: "Hands-free standby on PC"
+                                    color: "#e6edf3"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                }
+                                Switch {
+                                    checked: client.standbyEnabled
+                                    onToggled: client.setStandby(checked)
+                                }
+                            }
+                            Label {
+                                text: "\"Hey Codebeat\" wake word at the PC mic — this controls the desktop's standby listening."
+                                color: "#64748b"
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                                width: parent.width
+                            }
+                            RowLayout {
+                                width: parent.width
+                                spacing: 8
+                                Label {
+                                    text: "Speak replies aloud"
+                                    color: "#e6edf3"
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.Wrap
+                                }
+                                Switch {
+                                    checked: client.speakReplies
+                                    onToggled: client.speakReplies = checked
+                                }
+                            }
+                            Label {
+                                text: "Replies are synthesized on your PC and played here."
+                                color: "#64748b"
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                                width: parent.width
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Button {
+                            text: "💬  Chats"
+                            Layout.fillWidth: true
+                            onClicked: gotoList()
+                        }
+                        Button {
+                            text: "+  New Chat"
+                            Layout.fillWidth: true
+                            onClicked: {
+                                client.newConversation();
+                                gotoChat();
+                            }
+                        }
+                    }
+                    Button {
+                        text: "↻  Refresh status"
+                        Layout.fillWidth: true
+                        onClicked: client.refreshStatus()
+                    }
+                    Label {
+                        text: client.statusText
+                        color: client.connected ? "#34d399" : "#fbbf24"
+                        font.pixelSize: 11
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+                    Item { Layout.fillHeight: true }
                 }
             }
         }
@@ -311,6 +533,18 @@ ApplicationWindow {
                     }
                     MicButton {}
                     RoundButton {
+                        text: "🔊"
+                        enabled: client.connected && !client.busy
+                        onClicked: {
+                            var t = lastAssistantText();
+                            if (t)
+                                client.speakText(t);
+                        }
+                        ToolTip.text: "Speak last reply"
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 600
+                    }
+                    RoundButton {
                         id: sendBtn
                         text: "↑"
                         enabled: !client.busy
@@ -330,7 +564,7 @@ ApplicationWindow {
         target: client
         function onConnectedChanged() {
             if (client.connected)
-                gotoList();
+                gotoHome();
         }
     }
 }

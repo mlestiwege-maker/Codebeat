@@ -25,6 +25,7 @@ codebeat_repl
 codebeat_standby_listener
 
 # Generated runtime/personal data (regenerated locally at runtime)
+data/backups/
 data/processed/*
 !data/processed/.gitkeep
 data/logs/

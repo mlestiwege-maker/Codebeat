@@ -5,8 +5,11 @@
 #include <QObject>
 #include <QString>
 #include <QVariantList>
+#include <QVariantMap>
 
 QT_BEGIN_NAMESPACE
+class QAudioOutput;
+class QMediaPlayer;
 class QMediaRecorder;
 QT_END_NAMESPACE
 
@@ -25,6 +28,9 @@ class CompanionClient final : public QObject {
     Q_PROPERTY(QVariantList messages READ messages NOTIFY messagesChanged)
     Q_PROPERTY(QString activeConversationId READ activeConversationId NOTIFY activeConversationIdChanged)
     Q_PROPERTY(QString composerText READ composerText WRITE setComposerText NOTIFY composerTextChanged)
+    Q_PROPERTY(QVariantMap statusData READ statusData NOTIFY statusDataChanged)
+    Q_PROPERTY(bool standbyEnabled READ standbyEnabled NOTIFY standbyEnabledChanged)
+    Q_PROPERTY(bool speakReplies READ speakReplies WRITE setSpeakReplies NOTIFY speakRepliesChanged)
     Q_PROPERTY(bool supportsAudio READ supportsAudio CONSTANT)
 
 public:
@@ -42,6 +48,10 @@ public:
     QString activeConversationId() const { return activeConversationId_; }
     QString composerText() const { return composerText_; }
     void setComposerText(const QString& text);
+    QVariantMap statusData() const { return statusData_; }
+    bool standbyEnabled() const { return standbyEnabled_; }
+    bool speakReplies() const { return speakReplies_; }
+    void setSpeakReplies(bool on);
     bool supportsAudio() const {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
         return true;
@@ -57,6 +67,9 @@ public:
     Q_INVOKABLE void deleteConversation(const QString& id);
     Q_INVOKABLE void sendMessage(const QString& text);
     Q_INVOKABLE void recordAndTranscribe();
+    Q_INVOKABLE void refreshStatus();
+    Q_INVOKABLE void setStandby(bool enabled);
+    Q_INVOKABLE void speakText(const QString& text);
 
 signals:
     void pcUrlChanged();
@@ -68,6 +81,9 @@ signals:
     void messagesChanged();
     void activeConversationIdChanged();
     void composerTextChanged();
+    void statusDataChanged();
+    void standbyEnabledChanged();
+    void speakRepliesChanged();
     void conversationOpened();
 
 private:
@@ -91,8 +107,13 @@ private:
     QVariantList messages_;
     QString activeConversationId_;
     QString composerText_;
+    QVariantMap statusData_;
+    bool standbyEnabled_{false};
+    bool speakReplies_{false};
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
     QMediaRecorder* recorder_{nullptr};
+    QMediaPlayer* player_{nullptr};
+    QAudioOutput* audioOutput_{nullptr};
 #endif
 };

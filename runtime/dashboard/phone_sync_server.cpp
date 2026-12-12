@@ -11,10 +11,11 @@ PhoneSyncServer::PhoneSyncServer(QObject* parent) : QObject(parent) {
     connect(server_, &QTcpServer::newConnection, this, &PhoneSyncServer::onNewConnection);
 }
 
-void PhoneSyncServer::setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt) {
+void PhoneSyncServer::setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts) {
     jsonHandler_ = std::move(json);
     chatHandler_ = std::move(chat);
     sttHandler_ = std::move(stt);
+    ttsHandler_ = std::move(tts);
 }
 
 bool PhoneSyncServer::listen(quint16 port) {
@@ -63,20 +64,27 @@ bool PhoneSyncServer::authorized(const QString& path, const QHash<QString, QStri
 }
 
 void PhoneSyncServer::respondJson(QTcpSocket* socket, int status, const QJsonObject& obj) {
+    respondRaw(socket, status, QStringLiteral("application/json"),
+               QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
+void PhoneSyncServer::respondRaw(QTcpSocket* socket, int status, const QString& contentType,
+                                 const QByteArray& body) {
     if (socket == nullptr) {
         return;
     }
-    const QByteArray body = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     const QString reason = status == 200 ? QStringLiteral("OK")
         : status == 400 ? QStringLiteral("Bad Request")
         : status == 401 ? QStringLiteral("Unauthorized")
         : status == 404 ? QStringLiteral("Not Found")
         : status == 405 ? QStringLiteral("Method Not Allowed")
+        : status == 500 ? QStringLiteral("Internal Server Error")
                         : QStringLiteral("Error");
     const QString head =
-        QStringLiteral("HTTP/1.1 %1 %2\r\nContent-Type: application/json\r\nContent-Length: %3\r\nConnection: close\r\n\r\n")
+        QStringLiteral("HTTP/1.1 %1 %2\r\nContent-Type: %3\r\nContent-Length: %4\r\nConnection: close\r\n\r\n")
             .arg(status)
             .arg(reason)
+            .arg(contentType)
             .arg(body.size());
     if (socket->state() == QAbstractSocket::ConnectedState) {
         socket->write(head.toLatin1());
@@ -180,6 +188,31 @@ void PhoneSyncServer::routeRequest(QTcpSocket* socket, const QString& method, co
         sttHandler_(body, [this, guard](const QString& text) {
             if (guard != nullptr) {
                 respondJson(guard.data(), 200, {{QStringLiteral("text"), text}});
+            }
+        });
+        return;
+    }
+
+    if (method == QStringLiteral("POST") && path == QStringLiteral("/api/tts")) {
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        const QString text = (err.error == QJsonParseError::NoError && doc.isObject())
+                                 ? doc.object().value(QStringLiteral("text")).toString()
+                                 : QString{};
+        if (text.trimmed().isEmpty() || !ttsHandler_) {
+            respondJson(socket, 400, {{QStringLiteral("error"), QStringLiteral("bad tts request")}});
+            return;
+        }
+        QPointer<QTcpSocket> guard(socket);
+        ttsHandler_(text, [this, guard](const QByteArray& audio) {
+            if (guard == nullptr) {
+                return;
+            }
+            if (audio.isEmpty()) {
+                respondJson(guard.data(), 500,
+                            {{QStringLiteral("error"), QStringLiteral("speech synthesis unavailable on PC")}});
+            } else {
+                respondRaw(guard.data(), 200, QStringLiteral("audio/wav"), audio);
             }
         });
         return;

@@ -12,8 +12,10 @@
 #include <QUrl>
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
+#include <QAudioOutput>
 #include <QCoreApplication>
 #include <QMediaFormat>
+#include <QMediaPlayer>
 #include <QMediaRecorder>
 #include <QPermission>
 #endif
@@ -28,11 +30,15 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
     QMediaFormat format(QMediaFormat::MPEG4);
     format.setAudioCodec(QMediaFormat::AudioCodec::AAC);
     recorder_->setMediaFormat(format);
+    audioOutput_ = new QAudioOutput(this);
+    player_ = new QMediaPlayer(this);
+    player_->setAudioOutput(audioOutput_);
 #endif
     // Restore last paired PC from settings.
     QSettings settings;
     pcUrl_ = settings.value(QStringLiteral("pcUrl"), pcUrl_).toString();
     token_ = settings.value(QStringLiteral("token")).toString();
+    speakReplies_ = settings.value(QStringLiteral("speakReplies"), false).toBool();
 }
 
 void CompanionClient::setPcUrl(const QString& url) {
@@ -60,6 +66,15 @@ void CompanionClient::setToken(const QString& token) {
     token_ = trimmed;
     emit tokenChanged();
     QSettings().setValue(QStringLiteral("token"), token_);
+}
+
+void CompanionClient::setSpeakReplies(bool on) {
+    if (on == speakReplies_) {
+        return;
+    }
+    speakReplies_ = on;
+    emit speakRepliesChanged();
+    QSettings().setValue(QStringLiteral("speakReplies"), speakReplies_);
 }
 
 void CompanionClient::setComposerText(const QString& text) {
@@ -123,6 +138,7 @@ void CompanionClient::connectToServer() {
             setStatus(QStringLiteral("✓ Connected to Codebeat"));
             setBusy(false);
             refreshConversations();
+            refreshStatus();
         } else {
             setConnected(false);
             fail(QStringLiteral("Could not reach %1 (HTTP %2) — check address, token and that Codebeat is running")
@@ -355,7 +371,106 @@ void CompanionClient::sendMessage(const QString& text) {
         emit messagesChanged();
         setStatus(QStringLiteral("✓ Connected to Codebeat"));
         refreshConversations();
+        if (speakReplies_) {
+            speakText(replyText);
+        }
     });
+}
+
+void CompanionClient::refreshStatus() {
+    if (!connected_) {
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/status")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            return;  // keep last known status; header dot shows connectivity
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            return;
+        }
+        statusData_ = doc.object().toVariantMap();
+        emit statusDataChanged();
+        const bool standby = statusData_.value(QStringLiteral("standby"), false).toBool();
+        if (standby != standbyEnabled_) {
+            standbyEnabled_ = standby;
+            emit standbyEnabledChanged();
+        }
+    });
+}
+
+void CompanionClient::setStandby(bool enabled) {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("enabled"), enabled}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/standby")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, enabled]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        if (code != 200 || err.error != QJsonParseError::NoError) {
+            fail(QStringLiteral("Standby toggle failed (HTTP %1)").arg(code));
+            refreshStatus();  // re-sync the switch with the PC truth
+            return;
+        }
+        const bool standby = doc.object().value(QStringLiteral("standby")).toBool(enabled);
+        if (standby != standbyEnabled_) {
+            standbyEnabled_ = standby;
+            emit standbyEnabledChanged();
+        }
+        setStatus(standby ? QStringLiteral("🎧 Voice standby on — say \"Hey Codebeat\" near the PC")
+                          : QStringLiteral("Voice standby off"));
+    });
+}
+
+void CompanionClient::speakText(const QString& text) {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    const QString clean = text.trimmed().left(800);
+    if (clean.isEmpty() || !connected_) {
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("text"), clean}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/tts")));
+    req.setTransferTimeout(60000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QString contentType =
+            reply->header(QNetworkRequest::ContentTypeHeader).toString();
+        reply->deleteLater();
+        if (code != 200 || data.isEmpty() || !contentType.contains(QStringLiteral("audio"))) {
+            setStatus(QStringLiteral("Speech output unavailable right now"));
+            return;
+        }
+        const QString path = QStandardPaths::writableLocation(QStandardPaths::TempLocation) +
+                             QStringLiteral("/codebeat_tts_reply.wav");
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly) || f.write(data) < 0) {
+            setStatus(QStringLiteral("Could not save speech audio"));
+            return;
+        }
+        f.close();
+        player_->stop();
+        player_->setSource(QUrl::fromLocalFile(path));
+        player_->play();
+    });
+#else
+    setStatus(QStringLiteral("Speech output is not available in this build"));
+#endif
 }
 
 void CompanionClient::recordAndTranscribe() {

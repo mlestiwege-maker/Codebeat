@@ -7677,6 +7677,56 @@ void MainWindow::startSyncServer() {
                 }
                 return o;
             };
+            if (method == QStringLiteral("GET") && path == QStringLiteral("/api/status")) {
+                QJsonArray rems;
+                const qint64 now = QDateTime::currentSecsSinceEpoch();
+                std::vector<Reminder> sortedReminders = reminders_;
+                std::sort(sortedReminders.begin(), sortedReminders.end(),
+                          [](const Reminder& a, const Reminder& b) {
+                              return a.due_epoch_secs < b.due_epoch_secs;
+                          });
+                for (const auto& r : sortedReminders) {
+                    if (r.due_epoch_secs >= now - 3600 && rems.size() < 6) {
+                        rems.append(QJsonObject{
+                            {QStringLiteral("text"), r.text},
+                            {QStringLiteral("when"),
+                             QDateTime::fromSecsSinceEpoch(r.due_epoch_secs)
+                                 .toString(QStringLiteral("yyyy-MM-dd HH:mm"))}});
+                    }
+                }
+                const auto convs = chatStore_.conversations();
+                int pinned = 0;
+                for (const auto& c : convs) {
+                    if (c.pinned) {
+                        ++pinned;
+                    }
+                }
+                const int hour = QTime::currentTime().hour();
+                const QString greeting = hour < 12 ? QStringLiteral("Good morning, Sir")
+                    : hour < 18 ? QStringLiteral("Good afternoon, Sir")
+                                : QStringLiteral("Good evening, Sir");
+                return {200,
+                        {{QStringLiteral("greeting"), greeting},
+                         {QStringLiteral("briefing"), morningBriefingText()},
+                         {QStringLiteral("time"), QDateTime::currentDateTime().toString(Qt::ISODate)},
+                         {QStringLiteral("model"), ollama_model_},
+                         {QStringLiteral("ollamaEnabled"),
+                          qEnvironmentVariable("CODEBEAT_OLLAMA_ENABLED").trimmed() !=
+                              QStringLiteral("0")},
+                         {QStringLiteral("conversations"), static_cast<int>(convs.size())},
+                         {QStringLiteral("pinned"), pinned},
+                         {QStringLiteral("standby"), standby_listening_enabled_},
+                         {QStringLiteral("worklog"), worklogEnabled_},
+                         {QStringLiteral("reminders"), rems},
+                         {QStringLiteral("port"), syncServer_ != nullptr ? static_cast<int>(syncServer_->port()) : 8765}}};
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/standby")) {
+                const bool on = body.value(QStringLiteral("enabled")).toBool(false);
+                runQuickAction(on ? QStringLiteral("voice standby on") : QStringLiteral("voice standby off"));
+                return {200,
+                        {{QStringLiteral("ok"), true},
+                         {QStringLiteral("standby"), standby_listening_enabled_}}};
+            }
             if (method == QStringLiteral("GET") && path == prefix) {
                 QJsonArray arr;
                 for (const auto& c : chatStore_.conversations()) {
@@ -7888,6 +7938,55 @@ void MainWindow::startSyncServer() {
                 QMetaObject::invokeMethod(self.data(), [self, done, text]() {
                     if (self) {
                         done(text);
+                    }
+                }, Qt::QueuedConnection);
+            });
+            (void)future;
+        },
+        [this](const QString& text, std::function<void(const QByteArray&)> done) {
+            // Speech-out for the phone: synthesize on the PC (ffmpeg's flite
+            // voices — no espeak/piper binaries on this machine) and return
+            // WAV bytes; the phone plays them with QMediaPlayer.
+            const QString clean = text.trimmed().left(800);
+            if (clean.isEmpty()) {
+                done(QByteArray{});
+                return;
+            }
+            const QString outPath = QDir::tempPath() + "/codebeat_phone_tts.wav";
+            QPointer<MainWindow> self(this);
+            auto future = QtConcurrent::run([self, clean, outPath, done]() {
+                if (!self) {
+                    return;
+                }
+                QString esc = clean;
+                esc.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+                esc.replace(QLatin1Char('\''), QStringLiteral("\\'"));
+                esc.replace(QLatin1Char(':'), QStringLiteral("\\:"));
+                esc.replace(QLatin1Char(';'), QStringLiteral("\\;"));
+                esc.replace(QLatin1Char(','), QStringLiteral("\\,"));
+                esc.replace(QLatin1Char('['), QStringLiteral("\\["));
+                esc.replace(QLatin1Char(']'), QStringLiteral("\\]"));
+                esc.replace(QLatin1Char('\n'), QLatin1Char(' '));
+                QByteArray audio;
+                QProcess proc;
+                proc.start(QStringLiteral("ffmpeg"),
+                           {QStringLiteral("-loglevel"), QStringLiteral("error"),
+                            QStringLiteral("-y"), QStringLiteral("-f"), QStringLiteral("lavfi"),
+                            QStringLiteral("-i"),
+                            QStringLiteral("flite=text='%1':voice=slt").arg(esc),
+                            QStringLiteral("-ar"), QStringLiteral("22050"),
+                            QStringLiteral("-ac"), QStringLiteral("1"), outPath});
+                if (proc.waitForStarted(5000) && proc.waitForFinished(60000) &&
+                    proc.exitCode() == 0) {
+                    QFile f(outPath);
+                    if (f.open(QIODevice::ReadOnly)) {
+                        audio = f.readAll();
+                        f.close();
+                    }
+                }
+                QMetaObject::invokeMethod(self.data(), [self, done, audio]() {
+                    if (self) {
+                        done(audio);
                     }
                 }, Qt::QueuedConnection);
             });
