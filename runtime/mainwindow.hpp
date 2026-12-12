@@ -170,7 +170,7 @@ private:
     void startVoiceCapture();
     void finalizeVoiceCapture(class QProcess* proc, int exitCode, QProcess::ExitStatus exitStatus);
     QString captureVoiceCommand();
-    void speakText(const QString& text);
+    void speakText(const QString& text, bool force = false);
     QString voiceDiagnostics() const;
     QString voiceAuditStatus() const;
     QString voiceAuditSummary() const;

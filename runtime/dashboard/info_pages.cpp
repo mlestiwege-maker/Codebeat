@@ -5,6 +5,7 @@
 #include <QPushButton>
 #include <QApplication>
 #include <QLineEdit>
+#include <QScrollArea>
 #include <QClipboard>
 #include <QSpinBox>
 #include <QHBoxLayout>
@@ -367,7 +368,17 @@ SettingsPage::SettingsPage(QWidget* parent) : QWidget(parent) {
         QString("color: %1; font-family: Monospace; font-size: 11px; border: none;").arg(kTextSecondary));
     cardLayout->addWidget(configLabel_);
     cardLayout->addStretch();
-    layout->addWidget(card, 1);
+
+    // The settings card outgrew the page height (toggles + groups + phone
+    // card): without scrolling, Qt compresses rows and text gets sliced
+    // vertically. Scroll instead, keeping natural row heights.
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setStyleSheet(QStringLiteral("QScrollArea { border: none; background: transparent; }"));
+    scroll->setWidget(card);
+    layout->addWidget(scroll, 1);
 
     QObject::connect(autoRefreshToggle_, &ToggleSwitch::toggled, this,
                       [this](bool checked) { emit autoRefreshToggled(checked); });

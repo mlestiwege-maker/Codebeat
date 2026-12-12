@@ -2447,8 +2447,8 @@ void MainWindow::updateVoiceModeBadge() {
     updateAiHomeSurface();
 }
 
-void MainWindow::speakText(const QString& text) {
-    if (!voice_output_enabled_) {
+void MainWindow::speakText(const QString& text, bool force) {
+    if (!voice_output_enabled_ && !force) {
         return;
     }
 
@@ -3277,6 +3277,10 @@ QString MainWindow::stripWakePrefix(const QString& text) const {
 
 void MainWindow::setStandbyListening(bool enabled) {
     standby_listening_enabled_ = enabled;
+    // Remember the choice across restarts (always-on unless user turns it off).
+    persistEnvValue(QStringLiteral("CODEBEAT_VOICE_STANDBY"),
+                    enabled ? QStringLiteral("1") : QStringLiteral("0"));
+    voice_standby_explicit_ = true;
     updateVoiceModeBadge();
     if (enabled) {
         scheduleNextStandbyCapture(300);
@@ -9011,7 +9015,15 @@ void MainWindow::onOllamaReplyReady() {
         static const char* acks[] = {"Certainly, sir. ", "At once, sir. ",
                                      "Very good, sir. ", "Of course, sir. "};
         const QString ack = QString::fromLatin1(acks[voiceReplyAckIndex_++ % 4]);
-        speakText(ack + response);
+        // Spoken reply for voice turns always; for typed turns when voice
+        // output is on, or whenever the prompt explicitly asked for voice.
+        const QString loweredPrompt = text.toLower();
+        const bool askedVoice = loweredPrompt.contains(QStringLiteral("reply by voice")) ||
+                                loweredPrompt.contains(QStringLiteral("say it out loud")) ||
+                                loweredPrompt.contains(QStringLiteral("answer out loud")) ||
+                                loweredPrompt.contains(QStringLiteral("read it out")) ||
+                                loweredPrompt.contains(QStringLiteral("speak it"));
+        speakText(ack + response, askedVoice);
     }
     checkReminders();
     focusChatInput();
