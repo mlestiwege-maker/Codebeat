@@ -6,7 +6,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick Network)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick Network Concurrent)
 # Optional but expected on Android: enables the microphone button.
 # (Without it the app still builds/runs; voice input is disabled.)
 find_package(Qt6 COMPONENTS Multimedia QUIET)
@@ -25,6 +25,7 @@ target_link_libraries(CodebeatCompanionApp PRIVATE
     Qt6::Qml
     Qt6::Quick
     Qt6::Network
+    Qt6::Concurrent
 )
 
 if(Qt6Multimedia_FOUND)

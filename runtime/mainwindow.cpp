@@ -1173,13 +1173,16 @@ QString MainWindow::ownerDisplayName() const {
 QString MainWindow::resolvePythonBin() const {
     const QString rootDir = codebeatRootDir();
 
-    const QString venvLocal = rootDir + "/.venv/bin/python";
-    const QString venvParent = rootDir + "/../.venv/bin/python";
-    if (QFileInfo::exists(venvLocal) && QFileInfo(venvLocal).isExecutable()) {
-        return venvLocal;
-    }
-    if (QFileInfo::exists(venvParent) && QFileInfo(venvParent).isExecutable()) {
-        return venvParent;
+    const QStringList candidates = {
+        rootDir + "/.venv/bin/python",
+        rootDir + "/.venv/bin/python3",
+        rootDir + "/../.venv/bin/python",
+        rootDir + "/../.venv/bin/python3",
+    };
+    for (const QString& candidate : candidates) {
+        if (QFileInfo::exists(candidate) && QFileInfo(candidate).isExecutable()) {
+            return candidate;
+        }
     }
     return "python3";
 }
@@ -2651,7 +2654,7 @@ void MainWindow::speakText(const QString& text, bool force) {
     }
 
     const QString piperBinCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/piper");
-    const QString piperPyCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/python");
+    const QString piperPyCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/python3");
     const QString piperBin = QFileInfo::exists(piperBinCandidate)
                                  ? piperBinCandidate
                                  : (QFileInfo::exists(piperPyCandidate)
@@ -7827,8 +7830,25 @@ void MainWindow::startSyncServer() {
                 const QString greeting = hour < 12 ? QStringLiteral("Good morning, Sir")
                     : hour < 18 ? QStringLiteral("Good afternoon, Sir")
                                 : QStringLiteral("Good evening, Sir");
+                QString ownerFull = qEnvironmentVariable("CODEBEAT_OWNER_NAME").trimmed();
+                // The in-app .env loader keeps surrounding quotes; bash strips them.
+                if (ownerFull.size() >= 2 && ownerFull.startsWith(QLatin1Char('"')) &&
+                    ownerFull.endsWith(QLatin1Char('"'))) {
+                    ownerFull = ownerFull.mid(1, ownerFull.size() - 2);
+                }
+                const QString ownerFirst = ownerFull.split(QLatin1Char(' '), Qt::SkipEmptyParts).value(0);
+                const QString greetingName =
+                    ownerFirst.isEmpty()
+                        ? greeting
+                        : QStringLiteral("%1, %2")
+                              .arg(hour < 12 ? QStringLiteral("Good morning")
+                                  : hour < 18 ? QStringLiteral("Good afternoon")
+                                              : QStringLiteral("Good evening"))
+                              .arg(ownerFirst);
                 return {200,
                         {{QStringLiteral("greeting"), greeting},
+                         {QStringLiteral("greetingName"), greetingName},
+                         {QStringLiteral("ownerName"), ownerFull},
                          {QStringLiteral("briefing"), morningBriefingText()},
                          {QStringLiteral("time"), QDateTime::currentDateTime().toString(Qt::ISODate)},
                          {QStringLiteral("model"), ollama_model_},
@@ -7915,6 +7935,24 @@ void MainWindow::startSyncServer() {
                     readTextFile(QStringLiteral("/proc/uptime")).section(QLatin1Char(' '), 0, 0).toDouble();
                 const double load1 =
                     readTextFile(QStringLiteral("/proc/loadavg")).section(QLatin1Char(' '), 0, 0).toDouble();
+                QJsonArray apps;
+                {
+                    QProcess proc;
+                    proc.start(QStringLiteral("ps"),
+                               {QStringLiteral("-eo"), QStringLiteral("comm="),
+                                QStringLiteral("--sort=-%cpu")});
+                    if (proc.waitForStarted(500) && proc.waitForFinished(2500)) {
+                        const QStringList lines =
+                            QString::fromUtf8(proc.readAllStandardOutput())
+                                .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                        for (const QString& line : lines) {
+                            const QString name = line.trimmed();
+                            if (!name.isEmpty() && apps.size() < 6) {
+                                apps.append(name);
+                            }
+                        }
+                    }
+                }
                 return {200,
                         {{QStringLiteral("cpuPercent"), cpuPct},
                          {QStringLiteral("memUsedPercent"), memUsedPct},
@@ -7925,7 +7963,8 @@ void MainWindow::startSyncServer() {
                          {QStringLiteral("uptimeSecs"), static_cast<qint64>(uptimeSecs)},
                          {QStringLiteral("load1"), load1},
                          {QStringLiteral("netRxBytes"), netRx},
-                         {QStringLiteral("netTxBytes"), netTx}}};
+                         {QStringLiteral("netTxBytes"), netTx},
+                         {QStringLiteral("apps"), apps}}};
             }
             if (method == QStringLiteral("GET") && path == QStringLiteral("/api/models")) {
                 QStringList names;

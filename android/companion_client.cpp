@@ -2,6 +2,8 @@
 
 #include <QClipboard>
 #include <QCryptographicHash>
+#include <QPointer>
+#include <QtConcurrentRun>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -1016,10 +1018,48 @@ bool CompanionClient::verifyPin(const QString& pin) {
 }
 
 void CompanionClient::attemptBiometric() {
-    // QtLocalAuthentication (fingerprint/face via BiometricPrompt) is not
-    // present in the current Android kits — honest placeholder until the
-    // module can be added; PIN unlock works today.
-    setStatus(QStringLiteral("Fingerprint unlock needs the biometric helper module — use your PIN for now"));
+#if defined(Q_OS_ANDROID)
+    // Real system biometric prompt (fingerprint/face enrolled on device) via
+    // the bundled org.codebeat.BiometricHelper Java class. Runs on a worker
+    // thread because the helper blocks until the prompt resolves.
+    QPointer<CompanionClient> self(this);
+    auto future = QtConcurrent::run([self]() {
+        bool ok = false;
+        const QJniObject ctx = QNativeInterface::QAndroidApplication::context();
+        if (ctx.isValid()) {
+            ok = QJniObject::callStaticMethod<jboolean>(
+                     "org/codebeat/BiometricHelper", "authenticateUser",
+                     "(Landroid/content/Context;)Z", ctx.object());
+            QJniEnvironment env;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                ok = false;
+            }
+        }
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, ok]() {
+                if (!self) {
+                    return;
+                }
+                if (ok) {
+                    if (self->locked_) {
+                        self->locked_ = false;
+                        emit self->lockedChanged();
+                    }
+                    self->dismissSplash();
+                    self->setStatus(QStringLiteral("✓ Welcome back, Sir"));
+                } else {
+                    self->setStatus(
+                        QStringLiteral("Biometric not recognized — use your PIN"));
+                }
+            },
+            Qt::QueuedConnection);
+    });
+    (void)future;
+#else
+    setStatus(QStringLiteral("Biometric unlock is available on Android phones"));
+#endif
 }
 
 void CompanionClient::startVoiceLoop() {
