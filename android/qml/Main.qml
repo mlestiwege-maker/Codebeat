@@ -192,13 +192,14 @@ ApplicationWindow {
     }
 
     header: ToolBar {
+        visible: !client.locked && !client.splashVisible
         background: Rectangle { color: "#0a0f18" }
         RowLayout {
             anchors.fill: parent
             anchors.margins: 8
             spacing: 8
             ToolButton {
-                text: stack.depth > 1 ? "←" : "☰"
+                text: stack.depth > 1 ? "←" : "⚙"
                 font.pixelSize: 16
                 contentItem: Text {
                     text: parent.text
@@ -266,6 +267,7 @@ ApplicationWindow {
 
     footer: TabBar {
         id: tabBar
+        visible: !client.locked && !client.splashVisible
         font.pixelSize: 11
         background: Rectangle { color: "#0a0f18" }
         TabButton {
@@ -357,18 +359,10 @@ ApplicationWindow {
                 window.pinEntry = "";
             }
         }
-        ScrollView {
-            id: lockScroll
-            anchors.fill: parent
-            clip: true
         ColumnLayout {
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.leftMargin: 30
-            anchors.rightMargin: 30
-            anchors.topMargin: 36
-            spacing: 10
+            anchors.centerIn: parent
+            width: parent.width - 60
+            spacing: 8
             Image {
                 source: "codebeat_icon.png"
                 width: 64
@@ -409,8 +403,8 @@ ApplicationWindow {
                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "⌫"]
                     RoundButton {
                         text: modelData
-                        implicitWidth: 56
-                        implicitHeight: 56
+                        implicitWidth: 48
+                        implicitHeight: 48
                         font.pixelSize: 20
                         enabled: modelData.length > 0
                         onClicked: {
@@ -467,7 +461,7 @@ ApplicationWindow {
                 spacing: 2
                 RoundButton {
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "⎙"
+                    text: "◉"
                     font.pixelSize: 26
                     implicitWidth: 58
                     implicitHeight: 58
@@ -488,7 +482,6 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
             }
-        }
         }
     }
 
@@ -879,7 +872,7 @@ ApplicationWindow {
                             }
                         }
                         Button {
-                            text: "⎙  Use Fingerprint / Face"
+                            text: "◉  Use Fingerprint / Face"
                             width: parent.width
                             onClicked: client.attemptBiometric()
                         }
