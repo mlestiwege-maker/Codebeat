@@ -1000,9 +1000,9 @@ ApplicationWindow {
                     // Big voice orb flanked by waveform bars (mockup layout)
                     Row {
                         Layout.alignment: Qt.AlignHCenter
-                        spacing: 6
+                        spacing: 4
                         Repeater {
-                            model: 8
+                            model: 6
                             Item {
                                 width: 6
                                 height: 64
@@ -1060,7 +1060,7 @@ ApplicationWindow {
                             }
                         }
                         Repeater {
-                            model: 8
+                            model: 6
                             Item {
                                 width: 6
                                 height: 64
@@ -1071,7 +1071,7 @@ ApplicationWindow {
                                     radius: 2
                                     height: (client.recording || client.voiceLoopActive)
                                             ? (window.waveHeights[23 - index] ? window.waveHeights[23 - index] : 8)
-                                            : 8 + (((7 - index) * 7) % 20)
+                                            : 8 + (((5 - index) * 7) % 20)
                                     color: Qt.hsla(0.52 - ((23 - index) / 23) * 0.2, 0.9, 0.62, 1)
                                 }
                             }

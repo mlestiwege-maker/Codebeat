@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QtConcurrentRun>
 #include <QDir>
 #include <QDirIterator>
@@ -222,6 +223,7 @@ void CompanionClient::setToken(const QString& token) {
     token_ = trimmed;
     emit tokenChanged();
     QSettings().setValue(QStringLiteral("token"), token_);
+    saveCache();  // backup copy inside the atomic cache file (survives prefs loss)
 }
 
 void CompanionClient::setSpeakReplies(bool on) {
@@ -326,7 +328,10 @@ void CompanionClient::refreshConversations() {
         const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         reply->deleteLater();
         if (code != 200) {
-            fail(QStringLiteral("Failed to load conversations (HTTP %1)").arg(code));
+            fail(QStringLiteral("Failed to load conversations (HTTP %1)%2")
+                     .arg(code)
+                     .arg(code == 401 ? QStringLiteral(" — token rejected: re-enter it from PC Settings > Phone Companion")
+                                      : QString{}));
             return;
         }
         QJsonParseError err;
@@ -466,7 +471,10 @@ void CompanionClient::openConversation(const QString& id) {
                 emit conversationOpened();
                 setStatus(QStringLiteral("Offline copy — reconnect to sync freshest"));
             } else {
-                fail(QStringLiteral("Failed to open conversation (HTTP %1)").arg(code));
+                fail(QStringLiteral("Failed to open conversation (HTTP %1)%2")
+                         .arg(code)
+                         .arg(code == 401 ? QStringLiteral(" — token rejected: re-enter it from PC Settings > Phone Companion")
+                                          : QString{}));
             }
             return;
         }
@@ -674,6 +682,13 @@ void CompanionClient::loadCache() {
     for (auto it = pendingObj.begin(); it != pendingObj.end(); ++it) {
         pendingMessages_.insert(it.key(), it.value().toArray().toVariantList());
     }
+    if (token_.isEmpty()) {
+        // QSettings token lost (e.g. corrupted prefs): adopt the cache backup.
+        const QString cachedToken = obj.value(QStringLiteral("token")).toString().trimmed();
+        if (!cachedToken.isEmpty()) {
+            token_ = cachedToken;
+        }
+    }
 }
 
 void CompanionClient::saveCache() const {
@@ -685,16 +700,17 @@ void CompanionClient::saveCache() const {
     for (auto it = pendingMessages_.begin(); it != pendingMessages_.end(); ++it) {
         pendingObj.insert(it.key(), QJsonArray::fromVariantList(it.value()));
     }
-    const QJsonObject root{{QStringLiteral("conversations"),
+    const QJsonObject root{{QStringLiteral("token"), token_},
+                           {QStringLiteral("conversations"),
                             QJsonArray::fromVariantList(cachedConversations_)},
                            {QStringLiteral("messages"), messagesObj},
                            {QStringLiteral("pending"), pendingObj}};
     const QString path = cacheFilePath();
     QDir().mkpath(QFileInfo(path).absolutePath());
-    QFile f(path);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
-        f.close();
+        f.commit();
     }
 }
 
