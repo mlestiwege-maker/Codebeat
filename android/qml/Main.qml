@@ -623,6 +623,7 @@ ApplicationWindow {
                 id: secScroll
                 anchors.fill: parent
                 clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
             ColumnLayout {
                 width: secScroll.availableWidth - 40
                 x: 20
@@ -946,6 +947,7 @@ ApplicationWindow {
                 id: homeScroll
                 anchors.fill: parent
                 clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 ColumnLayout {
                     id: homeCol
                     anchors.left: parent.left
@@ -1645,6 +1647,15 @@ ApplicationWindow {
                     }
                 }
                 Label {
+                    visible: !client.conversations || client.conversations.length === 0
+                    text: client.connected ? "No conversations yet — tap + New Chat to start one."
+                                           : "No saved chats on this phone yet.\nConnect once and they'll be cached here for offline use."
+                    color: "#64748b"
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    Layout.fillWidth: true
+                }
+                Label {
                     text: client.statusText
                     color: client.connected ? "#34d399" : "#fbbf24"
                     font.pixelSize: 11
@@ -2275,8 +2286,8 @@ ApplicationWindow {
                 onTriggered: {
                     client.refreshSystem();
                     var rx = client.systemData.netRxBytes;
-                    if (rx !== undefined && window.netPrevRx >= 0) {
-                        var delta = Math.max(0, rx - window.netPrevRx);
+                    if (rx !== undefined && netPrevRx >= 0) {
+                        var delta = Math.max(0, rx - netPrevRx);
                         var h = window.netHistory.slice();
                         h.push(delta);
                         while (h.length > 40)
@@ -2284,7 +2295,7 @@ ApplicationWindow {
                         window.netHistory = h;
                     }
                     if (rx !== undefined)
-                        window.netPrevRx = rx;
+                        netPrevRx = rx;
                 }
             }
 
@@ -2338,6 +2349,7 @@ ApplicationWindow {
                 id: sysScroll
                 anchors.fill: parent
                 clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                 ColumnLayout {
                     anchors.left: parent.left
                     anchors.right: parent.right
@@ -2537,18 +2549,21 @@ ApplicationWindow {
                             anchors.margins: 10
                             spacing: 10
                             Label {
-                                text: (client.systemData.cpuPercent || 0) < 90 ? "✅" : "⚠"
+                                text: !client.systemData.memTotalMb ? "📴"
+                                    : (client.systemData.cpuPercent || 0) < 90 ? "✅" : "⚠"
                                 font.pixelSize: 22
                             }
                             Column {
                                 Layout.fillWidth: true
                                 Label {
-                                    text: (client.systemData.cpuPercent || 0) < 90 ? "System Healthy" : "System Under Load"
+                                    text: !client.systemData.memTotalMb ? "No system data"
+                                        : (client.systemData.cpuPercent || 0) < 90 ? "System Healthy" : "System Under Load"
                                     color: "#e6edf3"
                                     font.bold: true
                                 }
                                 Label {
-                                    text: (client.systemData.cpuPercent || 0) < 90 ? "All systems are normal" : "CPU is high — check running apps"
+                                    text: !client.systemData.memTotalMb ? "Connect to your PC to load stats"
+                                        : (client.systemData.cpuPercent || 0) < 90 ? "All systems are normal" : "CPU is high — check running apps"
                                     color: "#7e93ad"
                                     font.pixelSize: 11
                                 }
@@ -2559,6 +2574,13 @@ ApplicationWindow {
                         text: "↻  Refresh"
                         Layout.fillWidth: true
                         onClicked: client.refreshSystem()
+                    }
+                    Label {
+                        text: client.statusText
+                        color: client.connected ? "#34d399" : "#fbbf24"
+                        font.pixelSize: 11
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
                     }
                     Item { Layout.fillHeight: true }
                 }

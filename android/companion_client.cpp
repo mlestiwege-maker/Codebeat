@@ -212,7 +212,9 @@ void CompanionClient::setPcUrl(const QString& url) {
     }
     pcUrl_ = normalized;
     emit pcUrlChanged();
-    QSettings().setValue(QStringLiteral("pcUrl"), pcUrl_);
+    QSettings pcSettings;
+    pcSettings.setValue(QStringLiteral("pcUrl"), pcUrl_);
+    pcSettings.sync();
 }
 
 void CompanionClient::setToken(const QString& token) {
@@ -222,7 +224,9 @@ void CompanionClient::setToken(const QString& token) {
     }
     token_ = trimmed;
     emit tokenChanged();
-    QSettings().setValue(QStringLiteral("token"), token_);
+    QSettings settings;
+    settings.setValue(QStringLiteral("token"), token_);
+    settings.sync();  // flush now: async prefs writes can be lost if the OS kills us
     saveCache();  // backup copy inside the atomic cache file (survives prefs loss)
 }
 
