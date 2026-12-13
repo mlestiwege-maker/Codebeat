@@ -39,6 +39,7 @@ qt_add_qml_module(CodebeatCompanionApp
     QML_FILES
         qml/Main.qml
         qml/MicButton.qml
+        qml/codebeat_icon.png
 )
 
 # --- Android packaging -------------------------------------------------

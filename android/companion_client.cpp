@@ -1,6 +1,7 @@
 #include "companion_client.hpp"
 
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -16,6 +17,7 @@
 #include <QTextDocument>
 #include <QTimer>
 #include <QUdpSocket>
+#include <QUuid>
 #include <QUrl>
 
 #include <cmath>
@@ -97,6 +99,10 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
     pcUrl_ = settings.value(QStringLiteral("pcUrl"), pcUrl_).toString();
     token_ = settings.value(QStringLiteral("token")).toString();
     speakReplies_ = settings.value(QStringLiteral("speakReplies"), false).toBool();
+    pinSalt_ = settings.value(QStringLiteral("pinSalt")).toString();
+    pinHash_ = settings.value(QStringLiteral("pinHash")).toString();
+    pinSet_ = !pinHash_.isEmpty();
+    locked_ = pinSet_;
 
     // Poll for PC-issued phone commands (find-my-phone ring) while paired.
     pollTimer_ = new QTimer(this);
@@ -131,6 +137,12 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
                     if (state == Qt::ApplicationActive && !connected_ && !connecting_ &&
                         !token_.isEmpty()) {
                         connectToServer();
+                    } else if (state == Qt::ApplicationInactive ||
+                               state == Qt::ApplicationSuspended) {
+                        if (pinSet_ && !locked_) {
+                            locked_ = true;
+                            emit lockedChanged();
+                        }
                     }
                 });
     }
@@ -255,6 +267,10 @@ QNetworkRequest CompanionClient::authedRequest(const QUrl& url) const {
 
 void CompanionClient::fail(const QString& message) {
     setBusy(false);
+    if (recording_) {
+        recording_ = false;
+        emit recordingChanged();
+    }
     setStatus(QStringLiteral("⚠ ") + message);
 }
 
@@ -496,6 +512,10 @@ void CompanionClient::sendMessage(const QString& text) {
                                                                           : serverErr)}});
             emit messagesChanged();
             setStatus(QStringLiteral("Reply failed"));
+            if (voiceLoopActive_) {
+                speakNextReply_ = false;
+                QTimer::singleShot(1500, this, &CompanionClient::voiceLoopStep);
+            }
             return;
         }
         const auto obj = doc.object();
@@ -510,8 +530,14 @@ void CompanionClient::sendMessage(const QString& text) {
         emit messagesChanged();
         setStatus(QStringLiteral("✓ Connected to Codebeat"));
         refreshConversations();
-        if (speakReplies_) {
+        const bool loopSpeak = speakNextReply_;
+        speakNextReply_ = false;
+        if (speakReplies_ || loopSpeak) {
             speakText(replyText);
+        }
+        if (voiceLoopActive_) {
+            const int delay = loopSpeak ? qMin(12000, 700 + int(replyText.size()) * 70) : 700;
+            QTimer::singleShot(delay, this, &CompanionClient::voiceLoopStep);
         }
     });
 }
@@ -928,6 +954,390 @@ void CompanionClient::smartHome(const QString& domain, const QString& entity, co
     });
 }
 
+void CompanionClient::dismissSplash() {
+    if (splashVisible_) {
+        splashVisible_ = false;
+        emit splashVisibleChanged();
+    }
+}
+
+namespace {
+QString pinHashFor(const QString& pin, const QString& salt) {
+    return QString::fromUtf8(
+        QCryptographicHash::hash((salt + pin).toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+} // namespace
+
+void CompanionClient::setPin(const QString& pin) {
+    if (pin.size() < 4) {
+        setStatus(QStringLiteral("PIN needs at least 4 digits"));
+        return;
+    }
+    pinSalt_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    pinHash_ = pinHashFor(pin, pinSalt_);
+    QSettings settings;
+    settings.setValue(QStringLiteral("pinSalt"), pinSalt_);
+    settings.setValue(QStringLiteral("pinHash"), pinHash_);
+    if (!pinSet_) {
+        pinSet_ = true;
+        emit pinSetChanged();
+    }
+    setStatus(QStringLiteral("✓ PIN set — app locks on launch and when backgrounded"));
+}
+
+void CompanionClient::clearPin() {
+    QSettings settings;
+    settings.remove(QStringLiteral("pinSalt"));
+    settings.remove(QStringLiteral("pinHash"));
+    pinSalt_.clear();
+    pinHash_.clear();
+    if (pinSet_) {
+        pinSet_ = false;
+        emit pinSetChanged();
+    }
+    if (locked_) {
+        locked_ = false;
+        emit lockedChanged();
+    }
+    setStatus(QStringLiteral("PIN removed"));
+}
+
+bool CompanionClient::verifyPin(const QString& pin) {
+    if (pinHash_.isEmpty()) {
+        return true;
+    }
+    const bool ok = pinHashFor(pin, pinSalt_) == pinHash_;
+    if (ok && locked_) {
+        locked_ = false;
+        emit lockedChanged();
+        dismissSplash();
+    }
+    return ok;
+}
+
+void CompanionClient::attemptBiometric() {
+    // QtLocalAuthentication (fingerprint/face via BiometricPrompt) is not
+    // present in the current Android kits — honest placeholder until the
+    // module can be added; PIN unlock works today.
+    setStatus(QStringLiteral("Fingerprint unlock needs the biometric helper module — use your PIN for now"));
+}
+
+void CompanionClient::startVoiceLoop() {
+    if (voiceLoopActive_) {
+        return;
+    }
+    if (!supportsAudio()) {
+        setStatus(QStringLiteral("Voice loop needs microphone support in this build"));
+        return;
+    }
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    voiceLoopActive_ = true;
+    emit voiceLoopActiveChanged();
+    setStatus(QStringLiteral("🎙 Voice mode — speak now (no wake word needed)"));
+    voiceLoopStep();
+}
+
+void CompanionClient::stopVoiceLoop() {
+    voiceLoopActive_ = false;
+    emit voiceLoopActiveChanged();
+    voiceResultCallback_ = nullptr;
+    speakNextReply_ = false;
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    if (recorder_ != nullptr && recorder_->recorderState() == QMediaRecorder::RecordingState) {
+        recorder_->stop();
+    }
+    if (recording_) {
+        recording_ = false;
+        emit recordingChanged();
+    }
+#endif
+    setStatus(QStringLiteral("Voice mode stopped"));
+}
+
+void CompanionClient::voiceLoopStep() {
+    if (!voiceLoopActive_) {
+        return;
+    }
+    voiceResultCallback_ = [this](const QString& text) {
+        if (!voiceLoopActive_) {
+            return;
+        }
+        if (text.trimmed().isEmpty()) {
+            QTimer::singleShot(800, this, &CompanionClient::voiceLoopStep);
+            return;
+        }
+        speakNextReply_ = true;
+        sendMessage(text);
+    };
+    recordAndTranscribe();
+}
+
+void CompanionClient::refreshSystem() {
+    if (!connected_) {
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/system")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            return;
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        if (err.error == QJsonParseError::NoError && doc.isObject()) {
+            systemData_ = doc.object().toVariantMap();
+            emit systemDataChanged();
+        }
+    });
+}
+
+void CompanionClient::refreshModels() {
+    if (!connected_) {
+        return;
+    }
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/models")));
+    req.setTransferTimeout(20000);
+    QNetworkReply* reply = nam_.get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray body = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200) {
+            return;
+        }
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            return;
+        }
+        const auto obj = doc.object();
+        modelsList_ = obj.value(QStringLiteral("models")).toArray().toVariantList();
+        routesList_ = obj.value(QStringLiteral("routes")).toArray().toVariantList();
+        currentModel_ = obj.value(QStringLiteral("current")).toString();
+        emit modelsChanged();
+    });
+}
+
+void CompanionClient::setModel(const QString& name) {
+    if (!connected_ || name.trimmed().isEmpty()) {
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("model"), name.trimmed()}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/model")));
+    req.setTransferTimeout(15000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, name]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code == 200) {
+            currentModel_ = name.trimmed();
+            emit modelsChanged();
+            setStatus(QStringLiteral("✓ AI model: %1").arg(currentModel_));
+        } else {
+            fail(QStringLiteral("Model switch failed (HTTP %1)").arg(code));
+        }
+    });
+}
+
+void CompanionClient::runTerminalCommand(const QString& command) {
+    const QString cmd = command.trimmed();
+    if (cmd.isEmpty() || busyTerminal_) {
+        return;
+    }
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    terminalLines_.append(QVariantMap{{QStringLiteral("kind"), QStringLiteral("cmd")},
+                                      {QStringLiteral("text"), QStringLiteral("$ ") + cmd}});
+    terminalSessions_.insert(terminalSession_, terminalLines_);
+    busyTerminal_ = true;
+    emit terminalChanged();
+
+    const QJsonObject body{{QStringLiteral("session"), terminalSession_},
+                           {QStringLiteral("command"), cmd}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/terminal")));
+    req.setTransferTimeout(150000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, cmd]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        busyTerminal_ = false;
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        if (code != 200 || err.error != QJsonParseError::NoError || !doc.isObject()) {
+            terminalLines_.append(QVariantMap{{QStringLiteral("kind"), QStringLiteral("err")},
+                                               {QStringLiteral("text"),
+                                                QStringLiteral("[request failed HTTP %1]").arg(code)}});
+        } else {
+            const auto obj = doc.object();
+            const int exitCode = obj.value(QStringLiteral("exitCode")).toInt(-1);
+            terminalCwd_ = obj.value(QStringLiteral("cwd")).toString();
+            const QString out = obj.value(QStringLiteral("output")).toString();
+            for (const auto& line : out.split(QLatin1Char('\n'))) {
+                terminalLines_.append(QVariantMap{
+                    {QStringLiteral("kind"), exitCode == 0 ? QStringLiteral("out")
+                                                          : QStringLiteral("err")},
+                    {QStringLiteral("text"), line}});
+            }
+            if (exitCode != 0) {
+                terminalLines_.append(QVariantMap{
+                    {QStringLiteral("kind"), QStringLiteral("err")},
+                    {QStringLiteral("text"), QStringLiteral("[exit %1]").arg(exitCode)}});
+            }
+        }
+        terminalSessions_.insert(terminalSession_, terminalLines_);
+        emit terminalChanged();
+    });
+}
+
+void CompanionClient::switchTerminalSession(const QString& session) {
+    if (session.isEmpty() || session == terminalSession_) {
+        return;
+    }
+    terminalSession_ = session;
+    terminalLines_ = terminalSessions_.value(session);
+    terminalCwd_.clear();
+    emit terminalChanged();
+}
+
+void CompanionClient::clearTerminal() {
+    terminalSessions_.remove(terminalSession_);
+    terminalLines_.clear();
+    emit terminalChanged();
+}
+
+void CompanionClient::listFiles() {
+    if (!connected_) {
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("root"), browseRoot_},
+                           {QStringLiteral("path"), browsePath_}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/files/list")));
+    req.setTransferTimeout(20000);
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        if (code != 200 || err.error != QJsonParseError::NoError || !doc.isObject()) {
+            fileEntries_.clear();
+            emit filesChanged();
+            return;
+        }
+        const auto obj = doc.object();
+        fileEntries_ = obj.value(QStringLiteral("entries")).toArray().toVariantList();
+        browsePath_ = obj.value(QStringLiteral("path")).toString();
+        browseRoot_ = obj.value(QStringLiteral("root")).toString();
+        if (browseRoot_.isEmpty()) {
+            browseRoot_ = QStringLiteral("shared");
+        }
+        emit filesChanged();
+    });
+}
+
+void CompanionClient::openDir(const QString& name) {
+    browsePath_ = browsePath_.isEmpty() ? name : browsePath_ + QLatin1Char('/') + name;
+    listFiles();
+}
+
+void CompanionClient::goUpDir() {
+    if (browsePath_.isEmpty()) {
+        browseRoot_ = browseRoot_ == QStringLiteral("shared") ? QStringLiteral("project")
+                                                              : QStringLiteral("shared");
+    } else {
+        const int idx = browsePath_.lastIndexOf(QLatin1Char('/'));
+        browsePath_ = idx > 0 ? browsePath_.left(idx) : QString{};
+    }
+    listFiles();
+}
+
+void CompanionClient::downloadFile(const QString& name) {
+    if (!connected_) {
+        setStatus(QStringLiteral("Connect to your PC first"));
+        return;
+    }
+    const QJsonObject body{{QStringLiteral("name"), name},
+                           {QStringLiteral("path"), browseRoot_ + QLatin1Char(':') + browsePath_}};
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/files/get")));
+    req.setTransferTimeout(120000);
+    setStatus(QStringLiteral("Downloading %1…").arg(name));
+    QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, name]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code != 200 || data.isEmpty()) {
+            setStatus(QStringLiteral("Download failed (HTTP %1)").arg(code));
+            return;
+        }
+        const QString ext = QFileInfo(name).suffix().toLower();
+        static const QStringList textExts = {
+            QStringLiteral("txt"), QStringLiteral("md"),  QStringLiteral("cpp"),
+            QStringLiteral("hpp"), QStringLiteral("h"),   QStringLiteral("py"),
+            QStringLiteral("json"), QStringLiteral("log"), QStringLiteral("sh"),
+            QStringLiteral("yml"), QStringLiteral("yaml"), QStringLiteral("csv"),
+            QStringLiteral("js"),  QStringLiteral("java"), QStringLiteral("rs"),
+            QStringLiteral("cmake"), QStringLiteral("ts")};
+        if (textExts.contains(ext) && data.size() < 200000) {
+            fileViewerText_ = QString::fromUtf8(data);
+            fileViewerTitle_ = name;
+            emit fileViewerChanged();
+            emit fileReady();
+            return;
+        }
+        const QString path = QStandardPaths::writableLocation(QStandardPaths::TempLocation) +
+                             QLatin1Char('/') + QFileInfo(name).fileName();
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly)) {
+            f.write(data);
+            f.close();
+        }
+        setStatus(QStringLiteral("✓ Downloaded %1 (%2 KB) to phone cache")
+                      .arg(name)
+                      .arg(data.size() / 1024));
+    });
+}
+
+void CompanionClient::copyText(const QString& text) {
+    if (!text.isEmpty()) {
+        QGuiApplication::clipboard()->setText(text);
+        setStatus(QStringLiteral("✓ Copied to clipboard"));
+    }
+}
+
+void CompanionClient::setBrowseRoot(const QString& root) {
+    if (root != QStringLiteral("shared") && root != QStringLiteral("project")) {
+        return;
+    }
+    browseRoot_ = root;
+    browsePath_.clear();
+    emit filesChanged();
+    listFiles();
+}
+
+void CompanionClient::signOut() {
+    setToken(QString{});
+    setConnected(false);
+    conversations_.clear();
+    messages_.clear();
+    activeConversationId_.clear();
+    emit conversationsChanged();
+    emit messagesChanged();
+    emit activeConversationIdChanged();
+    setStatus(QStringLiteral("Signed out — pair again with the PC token"));
+}
+
 void CompanionClient::recordAndTranscribe() {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
     if (busy_) {
@@ -966,6 +1376,8 @@ void CompanionClient::beginRecording() {
     setBusy(true);
     setStatus(QStringLiteral("🎙 Listening… speak now (6s)"));
     recorder_->record();
+    recording_ = true;
+    emit recordingChanged();
     QTimer::singleShot(6000, this, [this, path]() {
         recorder_->stop();
         QFile f(path);
@@ -991,8 +1403,18 @@ void CompanionClient::beginRecording() {
                 fail(QStringLiteral("Transcription failed (HTTP %1)").arg(code));
                 return;
             }
-            setComposerText(text);
-            setStatus(QStringLiteral("✓ Heard you — review, then tap Send"));
+            if (recording_) {
+                recording_ = false;
+                emit recordingChanged();
+            }
+            if (voiceResultCallback_) {
+                auto cb = voiceResultCallback_;
+                voiceResultCallback_ = nullptr;
+                cb(text);
+            } else {
+                setComposerText(text);
+                setStatus(QStringLiteral("✓ Heard you — review, then tap Send"));
+            }
         });
     });
 #else

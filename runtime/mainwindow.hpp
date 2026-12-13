@@ -431,6 +431,7 @@ private:
     bool phoneCharging_{false};
     QString phoneModel_;
     bool phoneRingPending_{false};
+    QHash<QString, QString> terminalCwd_;
     bool focusMode_{false};
     qint64 lastUserActivitySecs_{0};
     int queuedFocusNotifications_{0};

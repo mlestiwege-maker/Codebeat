@@ -12,12 +12,14 @@ PhoneSyncServer::PhoneSyncServer(QObject* parent) : QObject(parent) {
 }
 
 void PhoneSyncServer::setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts,
-                                  FileHandler file) {
+                                  FileHandler file, DownloadHandler download, TerminalHandler terminal) {
     jsonHandler_ = std::move(json);
     chatHandler_ = std::move(chat);
     sttHandler_ = std::move(stt);
     ttsHandler_ = std::move(tts);
     fileHandler_ = std::move(file);
+    downloadHandler_ = std::move(download);
+    terminalHandler_ = std::move(terminal);
 }
 
 bool PhoneSyncServer::listen(quint16 port) {
@@ -208,6 +210,57 @@ void PhoneSyncServer::routeRequest(QTcpSocket* socket, const QString& method, co
                 respondJson(guard.data(), 200, reply);
             }
         });
+        return;
+    }
+
+    if (method == QStringLiteral("POST") && path == QStringLiteral("/api/files/get")) {
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        const QString name = (err.error == QJsonParseError::NoError && doc.isObject())
+                                 ? doc.object().value(QStringLiteral("name")).toString()
+                                 : QString{};
+        const QString subdir = (err.error == QJsonParseError::NoError && doc.isObject())
+                                   ? doc.object().value(QStringLiteral("path")).toString()
+                                   : QString{};
+        if (name.isEmpty() || !downloadHandler_) {
+            respondJson(socket, 400, {{QStringLiteral("error"), QStringLiteral("bad file request")}});
+            return;
+        }
+        QPointer<QTcpSocket> guard(socket);
+        downloadHandler_(name, subdir, [this, guard](const QByteArray& bytes) {
+            if (guard == nullptr) {
+                return;
+            }
+            if (bytes.isEmpty()) {
+                respondJson(guard.data(), 404,
+                            {{QStringLiteral("error"), QStringLiteral("file not found")}});
+            } else {
+                respondRaw(guard.data(), 200, QStringLiteral("application/octet-stream"), bytes);
+            }
+        });
+        return;
+    }
+
+    if (method == QStringLiteral("POST") && path == QStringLiteral("/api/terminal")) {
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(body, &err);
+        const QString command = (err.error == QJsonParseError::NoError && doc.isObject())
+                                    ? doc.object().value(QStringLiteral("command")).toString()
+                                    : QString{};
+        const QString session = (err.error == QJsonParseError::NoError && doc.isObject())
+                                    ? doc.object().value(QStringLiteral("session")).toString()
+                                    : QString{};
+        if (command.trimmed().isEmpty() || !terminalHandler_) {
+            respondJson(socket, 400, {{QStringLiteral("error"), QStringLiteral("bad terminal request")}});
+            return;
+        }
+        QPointer<QTcpSocket> guard(socket);
+        terminalHandler_(session.isEmpty() ? QStringLiteral("shell1") : session, command,
+                         [this, guard](const QJsonObject& reply) {
+                             if (guard != nullptr) {
+                                 respondJson(guard.data(), 200, reply);
+                             }
+                         });
         return;
     }
 

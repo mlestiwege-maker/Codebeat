@@ -49,6 +49,7 @@
 #include <QInputDialog>
 #include <QSaveFile>
 #include <QMessageBox>
+#include <QStorageInfo>
 #include <QUdpSocket>
 #include <QNetworkInterface>
 #include <QShortcut>
@@ -7847,6 +7848,178 @@ void MainWindow::startSyncServer() {
                           !qEnvironmentVariable("CODEBEAT_HA_URL").trimmed().isEmpty()},
                          {QStringLiteral("port"), syncServer_ != nullptr ? static_cast<int>(syncServer_->port()) : 8765}}};
             }
+            if (method == QStringLiteral("GET") && path == QStringLiteral("/api/system")) {
+                auto readTextFile = [](const QString& p) {
+                    QFile f(p);
+                    return f.open(QIODevice::ReadOnly | QIODevice::Text)
+                               ? QString::fromUtf8(f.readAll())
+                               : QString{};
+                };
+                double cpuPct = 0.0;
+                {
+                    static qint64 prevIdle = 0;
+                    static qint64 prevTotal = 0;
+                    const QString firstLine = readTextFile(QStringLiteral("/proc/stat")).section(
+                        QLatin1Char('\n'), 0, 0);
+                    const QStringList parts = firstLine.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                    if (parts.size() >= 5 && parts.at(0) == QStringLiteral("cpu")) {
+                        qint64 total = 0;
+                        for (int i = 1; i < parts.size(); ++i) {
+                            total += parts.at(i).toLongLong();
+                        }
+                        const qint64 idleAll =
+                            parts.at(4).toLongLong() + (parts.size() > 5 ? parts.at(5).toLongLong() : 0);
+                        if (prevTotal > 0 && total > prevTotal) {
+                            const double busyDelta = double(total - prevTotal) - double(idleAll - prevIdle);
+                            cpuPct = 100.0 * busyDelta / double(total - prevTotal);
+                        }
+                        prevTotal = total;
+                        prevIdle = idleAll;
+                    }
+                }
+                qint64 memTotalKb = 0;
+                qint64 memAvailKb = 0;
+                for (const QString& line :
+                     readTextFile(QStringLiteral("/proc/meminfo")).split(QLatin1Char('\n'))) {
+                    if (line.startsWith(QStringLiteral("MemTotal:"))) {
+                        memTotalKb = line.section(QLatin1Char(':'), 1).split(
+                                         QLatin1Char(' '), Qt::SkipEmptyParts)
+                                         .value(0)
+                                         .toLongLong();
+                    } else if (line.startsWith(QStringLiteral("MemAvailable:"))) {
+                        memAvailKb = line.section(QLatin1Char(':'), 1).split(
+                                         QLatin1Char(' '), Qt::SkipEmptyParts)
+                                         .value(0)
+                                         .toLongLong();
+                    }
+                }
+                const double memUsedPct =
+                    memTotalKb > 0 ? 100.0 * double(memTotalKb - memAvailKb) / double(memTotalKb) : 0.0;
+                const QStorageInfo storage(QDir::rootPath());
+                qint64 netRx = 0;
+                qint64 netTx = 0;
+                for (const QString& line :
+                     readTextFile(QStringLiteral("/proc/net/dev")).split(QLatin1Char('\n'))) {
+                    const int colon = line.indexOf(QLatin1Char(':'));
+                    if (colon < 0 || line.left(colon).trimmed() == QStringLiteral("lo")) {
+                        continue;
+                    }
+                    const QStringList f =
+                        line.mid(colon + 1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                    if (f.size() >= 9) {
+                        netRx += f.at(0).toLongLong();
+                        netTx += f.at(8).toLongLong();
+                    }
+                }
+                const double uptimeSecs =
+                    readTextFile(QStringLiteral("/proc/uptime")).section(QLatin1Char(' '), 0, 0).toDouble();
+                const double load1 =
+                    readTextFile(QStringLiteral("/proc/loadavg")).section(QLatin1Char(' '), 0, 0).toDouble();
+                return {200,
+                        {{QStringLiteral("cpuPercent"), cpuPct},
+                         {QStringLiteral("memUsedPercent"), memUsedPct},
+                         {QStringLiteral("memTotalMb"), memTotalKb / 1024},
+                         {QStringLiteral("diskTotalGb"), storage.bytesTotal() / (1024 * 1024 * 1024)},
+                         {QStringLiteral("diskFreeGb"), storage.bytesAvailable() / (1024 * 1024 * 1024)},
+                         {QStringLiteral("battery"), batteryCacheText_},
+                         {QStringLiteral("uptimeSecs"), static_cast<qint64>(uptimeSecs)},
+                         {QStringLiteral("load1"), load1},
+                         {QStringLiteral("netRxBytes"), netRx},
+                         {QStringLiteral("netTxBytes"), netTx}}};
+            }
+            if (method == QStringLiteral("GET") && path == QStringLiteral("/api/models")) {
+                QStringList names;
+                {
+                    QProcess proc;
+                    proc.start(QStringLiteral("ollama"), {QStringLiteral("list")});
+                    if (proc.waitForStarted(1000) && proc.waitForFinished(3000)) {
+                        for (const QString& line :
+                             QString::fromUtf8(proc.readAllStandardOutput()).split(
+                                 QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                            const QString name = line.section(QLatin1Char(' '), 0, 0).trimmed();
+                            if (!name.isEmpty() && name != QStringLiteral("NAME")) {
+                                names.append(name);
+                            }
+                        }
+                    }
+                }
+                QJsonArray modelsArr;
+                for (const QString& n : names) {
+                    modelsArr.append(n);
+                }
+                QJsonArray routesArr;
+                for (const auto& e : aiModelEntries()) {
+                    routesArr.append(QJsonObject{{QStringLiteral("label"), e.label},
+                                                  {QStringLiteral("model"), e.model},
+                                                  {QStringLiteral("available"), e.available}});
+                }
+                return {200,
+                        {{QStringLiteral("current"), ollama_model_},
+                         {QStringLiteral("models"), modelsArr},
+                         {QStringLiteral("routes"), routesArr}}};
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/model")) {
+                const QString model = body.value(QStringLiteral("model")).toString().trimmed();
+                if (model.isEmpty()) {
+                    return {400, {{QStringLiteral("error"), QStringLiteral("empty model")}}};
+                }
+                ollama_model_ = model;
+                model_router_.setOllamaModel(model);
+                persistEnvValue(QStringLiteral("CODEBEAT_OLLAMA_MODEL"), model);
+                pushNotification(QStringLiteral("AI model switched to %1, Sir").arg(model));
+                return {200, {{QStringLiteral("ok"), true}, {QStringLiteral("current"), model}}};
+            }
+            if (method == QStringLiteral("POST") && path == QStringLiteral("/api/files/list")) {
+                auto resolveAllowed = [this, &body](const QString& sub, QString& rootOut) -> QString {
+                    const QString sharedRoot =
+                        QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) +
+                        QStringLiteral("/Codebeat");
+                    QStringList roots{sharedRoot, codebeatRootDir()};
+                    if (body.value(QStringLiteral("root")).toString() ==
+                        QStringLiteral("project")) {
+                        roots = {codebeatRootDir(), sharedRoot};
+                    }
+                    for (const QString& root : roots) {
+                        if (root.isEmpty()) {
+                            continue;
+                        }
+                        const QString full = QDir::cleanPath(QDir(root).filePath(sub));
+                        if (full == QDir(root).absolutePath() ||
+                            full.startsWith(QDir(root).absolutePath() + QLatin1Char('/'))) {
+                            rootOut = root;
+                            return full;
+                        }
+                    }
+                    return {};
+                };
+                QString rootUsed;
+                const QString full = resolveAllowed(
+                    body.value(QStringLiteral("path")).toString(), rootUsed);
+                if (full.isEmpty() || !QFileInfo(full).isDir()) {
+                    return {404, {{QStringLiteral("error"), QStringLiteral("directory not found")}}};
+                }
+                QJsonArray entries;
+                const QFileInfoList infos = QDir(full).entryInfoList(
+                    QDir::AllEntries | QDir::NoDotAndDotDot, QDir::DirsFirst | QDir::Name);
+                for (const QFileInfo& info : infos) {
+                    if (entries.size() >= 200) {
+                        break;
+                    }
+                    entries.append(QJsonObject{
+                        {QStringLiteral("name"), info.fileName()},
+                        {QStringLiteral("isDir"), info.isDir()},
+                        {QStringLiteral("size"), info.size()},
+                        {QStringLiteral("modified"),
+                         info.lastModified().toString(QStringLiteral("yyyy-MM-dd HH:mm"))}});
+                }
+                const QString rel = QDir(rootUsed).relativeFilePath(full);
+                return {200,
+                        {{QStringLiteral("path"), rel == QStringLiteral(".") ? QString{} : rel},
+                         {QStringLiteral("root"), rootUsed == codebeatRootDir()
+                                                     ? QStringLiteral("project")
+                                                     : QStringLiteral("shared")},
+                         {QStringLiteral("entries"), entries}}};
+            }
             if (method == QStringLiteral("POST") && path == QStringLiteral("/api/standby")) {
                 const bool on = body.value(QStringLiteral("enabled")).toBool(false);
                 runQuickAction(on ? QStringLiteral("voice standby on") : QStringLiteral("voice standby off"));
@@ -8250,6 +8423,94 @@ void MainWindow::startSyncServer() {
             respond({{QStringLiteral("ok"), ok},
                      {QStringLiteral("path"), ok ? path : QString{}},
                      {QStringLiteral("size"), bytes.size()}});
+        },
+        [this](const QString& name, const QString& subdir,
+               std::function<void(const QByteArray&)> done) {
+            // subdir format: "<rootTag>:<relative/path>" (rootTag shared|project)
+            QString tag = QStringLiteral("shared");
+            QString rel = subdir;
+            const int colonIdx = subdir.indexOf(QLatin1Char(':'));
+            if (colonIdx > 0) {
+                tag = subdir.left(colonIdx);
+                rel = subdir.mid(colonIdx + 1);
+            }
+            const QString sharedRoot =
+                QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) +
+                QStringLiteral("/Codebeat");
+            const QStringList roots = tag == QStringLiteral("project")
+                                          ? QStringList{codebeatRootDir(), sharedRoot}
+                                          : QStringList{sharedRoot, codebeatRootDir()};
+            const QString cleanName = QFileInfo(name).fileName();
+            QString full;
+            for (const QString& root : roots) {
+                if (root.isEmpty()) {
+                    continue;
+                }
+                const QString inner =
+                    rel.isEmpty() ? cleanName : rel + QLatin1Char('/') + cleanName;
+                const QString candidate = QDir::cleanPath(QDir(root).filePath(inner));
+                if ((candidate == QDir(root).absolutePath() ||
+                     candidate.startsWith(QDir(root).absolutePath() + QLatin1Char('/'))) &&
+                    QFileInfo(candidate).isFile()) {
+                    full = candidate;
+                    break;
+                }
+            }
+            if (full.isEmpty() || QFileInfo(full).size() > 32 * 1024 * 1024) {
+                done(QByteArray{});
+                return;
+            }
+            QFile f(full);
+            done(f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{});
+        },
+        [this](const QString& session, const QString& command,
+               std::function<void(const QJsonObject&)> respond) {
+            const QString cwd = terminalCwd_.value(session, QDir::homePath());
+            QPointer<MainWindow> self(this);
+            auto future = QtConcurrent::run([self, cwd, command, session, respond]() {
+                if (!self) {
+                    return;
+                }
+                QString escCwd = cwd;
+                escCwd.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+                const QString script =
+                    QStringLiteral("cd -- '%1' 2>/dev/null || cd ~; %2; "
+                                   "printf '\\n__CB_PWD__:%s\\n' \"$PWD\"")
+                        .arg(escCwd, command);
+                QProcess proc;
+                proc.start(QStringLiteral("bash"), {QStringLiteral("-lc"), script});
+                const bool finished = proc.waitForStarted(5000) && proc.waitForFinished(120000);
+                QString out = finished ? QString::fromUtf8(proc.readAllStandardOutput()) +
+                                             QString::fromUtf8(proc.readAllStandardError())
+                                       : QStringLiteral("[timeout]");
+                const int exitCode = finished ? proc.exitCode() : -1;
+                QString newCwd = cwd;
+                const QString marker = QStringLiteral("__CB_PWD__:");
+                const int mi = out.lastIndexOf(marker);
+                if (mi >= 0) {
+                    newCwd = out.mid(mi + marker.size()).trimmed().split(QLatin1Char('\n')).first();
+                    out = out.left(mi).trimmed();
+                }
+                QMetaObject::invokeMethod(
+                    self.data(),
+                    [self, session, newCwd, out, exitCode, respond]() {
+                        if (!self) {
+                            return;
+                        }
+                        self->terminalCwd_.insert(session, newCwd);
+                        QString trimmed = out;
+                        if (trimmed.size() > 60000) {
+                            trimmed = trimmed.left(30000) + QStringLiteral("\n...[truncated]...\n") +
+                                      trimmed.right(30000);
+                        }
+                        respond({{QStringLiteral("output"), trimmed},
+                                 {QStringLiteral("exitCode"), exitCode},
+                                 {QStringLiteral("cwd"), newCwd},
+                                 {QStringLiteral("session"), session}});
+                    },
+                    Qt::QueuedConnection);
+            });
+            (void)future;
         });
 
     bool ok = false;

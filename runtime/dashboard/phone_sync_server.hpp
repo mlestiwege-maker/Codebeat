@@ -54,12 +54,21 @@ public:
     // File upload: invoked with (filename, bytes); respond(JSON) once.
     using FileHandler = std::function<void(const QString& filename, const QByteArray& bytes,
                                            std::function<void(const QJsonObject&)> respond)>;
+    // File download: invoked with (name, subdir); done(bytes) from any thread
+    // (empty bytes => not found, 404 to the client).
+    using DownloadHandler = std::function<void(const QString& name, const QString& subdir,
+                                               std::function<void(const QByteArray&)> done)>;
+    // Remote terminal: invoked with (session, command); respond(JSON) once
+    // with {output, exitCode, cwd, session}. Runs async (held socket).
+    using TerminalHandler = std::function<void(const QString& session, const QString& command,
+                                               std::function<void(const QJsonObject&)> respond)>;
 
     explicit PhoneSyncServer(QObject* parent = nullptr);
 
     void setToken(const QString& token) { token_ = token; }
     void setHandlers(JsonHandler json, ChatHandler chat, SttHandler stt, BinaryHandler tts = {},
-                     FileHandler file = {});
+                     FileHandler file = {}, DownloadHandler download = {},
+                     TerminalHandler terminal = {});
 
     bool listen(quint16 port);
     void stop();
@@ -83,5 +92,7 @@ private:
     SttHandler sttHandler_;
     BinaryHandler ttsHandler_;
     FileHandler fileHandler_;
+    DownloadHandler downloadHandler_;
+    TerminalHandler terminalHandler_;
     QHash<QTcpSocket*, QByteArray> buffers_;
 };
