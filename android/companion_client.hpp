@@ -215,6 +215,9 @@ private:
     bool speakNextReply_{false};
     std::function<void(const QString&)> voiceResultCallback_;
     QVariantMap systemData_;
+    qint64 prevNetRx_{-1};
+    qint64 prevNetTx_{-1};
+    qint64 prevNetMs_{0};
     QVariantList modelsList_;
     QVariantList routesList_;
     QString currentModel_;

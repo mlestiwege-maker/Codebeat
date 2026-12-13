@@ -19,6 +19,7 @@ ApplicationWindow {
     readonly property var accentNames: ["Cyan", "Purple", "Pink", "Green", "Amber"]
 
     property string pinEntry: ""
+    property bool pinPadVisible: false
     property var waveHeights: []
     property var netHistory: []
 
@@ -89,6 +90,20 @@ ApplicationWindow {
         if (currentName() !== name)
             stack.push(comp);
     }
+    function pageTitle(name) {
+        switch (name) {
+        case "voice": return "Voice Mode";
+        case "terminal": return "Terminal";
+        case "system": return "System Monitor";
+        case "models": return "AI Model Hub";
+        case "projects": return "Projects";
+        case "viewer": return "File";
+        case "chat": return "Chat";
+        case "list": return "Chats";
+        case "settings": return "Settings";
+        default: return "";
+        }
+    }
     function tabIndexFor(name) {
         if (name === "home")
             return 0;
@@ -141,6 +156,11 @@ ApplicationWindow {
         }
         return "";
     }
+    function batteryPct() {
+        var b = client.systemData.battery ? String(client.systemData.battery) : "";
+        var m = b.match(/(\d+)\s*%/);
+        return m ? parseInt(m[1]) : -1;
+    }
     function appIcon(name) {
         var n = (name || "").toLowerCase();
         if (n.indexOf("chrome") >= 0 || n.indexOf("chromium") >= 0)
@@ -174,7 +194,7 @@ ApplicationWindow {
             anchors.margins: 8
             spacing: 8
             ToolButton {
-                text: stack.depth > 1 ? "←" : "⚙"
+                text: stack.depth > 1 ? "←" : "☰"
                 font.pixelSize: 16
                 contentItem: Text {
                     text: parent.text
@@ -189,14 +209,49 @@ ApplicationWindow {
                         gotoSettings();
                 }
             }
+            Row {
+                visible: window.currentName() === "home"
+                spacing: 0
+                Layout.fillWidth: true
+                Label {
+                    text: "CODE"
+                    color: "#e8f6ff"
+                    font.pixelSize: 16
+                    font.bold: true
+                }
+                Label {
+                    text: "BEAT"
+                    color: window.accent
+                    font.pixelSize: 16
+                    font.bold: true
+                }
+            }
             Label {
-                text: "CODEBEAT"
+                visible: window.currentName() !== "home"
+                text: window.pageTitle(window.currentName())
                 color: "#e8f6ff"
                 font.pixelSize: 16
                 font.bold: true
                 Layout.fillWidth: true
             }
+            Row {
+                spacing: 5
+                visible: window.currentName() === "home"
+                Rectangle {
+                    width: 9
+                    height: 9
+                    radius: 4
+                    y: 4
+                    color: client.connected ? "#34d399" : "#64748b"
+                }
+                Label {
+                    text: client.connected ? "Online" : "Offline"
+                    color: client.connected ? "#34d399" : "#64748b"
+                    font.pixelSize: 12
+                }
+            }
             Rectangle {
+                visible: window.currentName() !== "home"
                 radius: 6
                 width: 10
                 height: 10
@@ -292,14 +347,25 @@ ApplicationWindow {
             font.pixelSize: 12
         }
         MouseArea { anchors.fill: parent }
+        onVisibleChanged: {
+            if (visible) {
+                window.pinPadVisible = false;
+                window.pinEntry = "";
+            }
+        }
+        ScrollView {
+            id: lockScroll
+            anchors.fill: parent
+            clip: true
         ColumnLayout {
-            anchors.centerIn: parent
-            width: parent.width - 60
-            spacing: 14
+            width: lockScroll.availableWidth - 60
+            x: 30
+            y: 36
+            spacing: 10
             Image {
                 source: "codebeat_icon.png"
-                width: 84
-                height: 84
+                width: 64
+                height: 64
                 fillMode: Image.PreserveAspectFit
                 Layout.alignment: Qt.AlignHCenter
             }
@@ -316,22 +382,24 @@ ApplicationWindow {
                 Layout.alignment: Qt.AlignHCenter
             }
             Label {
+                visible: window.pinPadVisible
                 text: "●".repeat(window.pinEntry.length) + "○".repeat(Math.max(0, 4 - window.pinEntry.length))
                 color: window.accent
                 font.pixelSize: 20
                 Layout.alignment: Qt.AlignHCenter
             }
             GridLayout {
+                visible: window.pinPadVisible
                 columns: 3
-                columnSpacing: 14
-                rowSpacing: 14
+                columnSpacing: 10
+                rowSpacing: 10
                 Layout.alignment: Qt.AlignHCenter
                 Repeater {
                     model: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "⌫"]
                     RoundButton {
                         text: modelData
-                        implicitWidth: 64
-                        implicitHeight: 64
+                        implicitWidth: 56
+                        implicitHeight: 56
                         font.pixelSize: 20
                         enabled: modelData.length > 0
                         onClicked: {
@@ -347,7 +415,7 @@ ApplicationWindow {
                 text: "🔒  Enter Password"
                 Layout.fillWidth: true
                 implicitHeight: 52
-                enabled: window.pinEntry.length >= 4
+                enabled: !window.pinPadVisible || window.pinEntry.length >= 4
                 background: Rectangle {
                     radius: 16
                     gradient: Gradient {
@@ -358,7 +426,9 @@ ApplicationWindow {
                     opacity: parent.enabled ? 1.0 : 0.45
                 }
                 onClicked: {
-                    if (client.verifyPin(window.pinEntry))
+                    if (!window.pinPadVisible)
+                        window.pinPadVisible = true;
+                    else if (client.verifyPin(window.pinEntry))
                         window.pinEntry = "";
                 }
             }
@@ -408,6 +478,7 @@ ApplicationWindow {
                 horizontalAlignment: Text.AlignHCenter
             }
         }
+        }
     }
 
     // --- Splash overlay ---
@@ -416,19 +487,38 @@ ApplicationWindow {
         z: 200
         visible: client.splashVisible
         color: window.bg
+        Image {
+            anchors.centerIn: parent
+            width: 360
+            height: 360
+            source: "codebeat_icon.png"
+            fillMode: Image.PreserveAspectFit
+            opacity: 0.14
+        }
+        Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#020617" }
+                GradientStop { position: 0.6; color: "#070313" }
+                GradientStop { position: 1.0; color: "#020617" }
+            }
+            opacity: 0.55
+        }
         Timer {
             interval: 2200
             running: client.splashVisible
             onTriggered: client.dismissSplash()
         }
         ColumnLayout {
-            anchors.centerIn: parent
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.top: parent.top
+            anchors.topMargin: 80
             width: parent.width - 60
             spacing: 12
             Image {
                 source: "codebeat_icon.png"
-                width: 170
-                height: 170
+                width: 190
+                height: 190
                 fillMode: Image.PreserveAspectFit
                 Layout.alignment: Qt.AlignHCenter
             }
@@ -450,6 +540,7 @@ ApplicationWindow {
                 color: "#7e93ad"
                 Layout.alignment: Qt.AlignHCenter
             }
+            Item { implicitHeight: 130 }
             Rectangle {
                 width: 220
                 height: 6
@@ -650,11 +741,11 @@ ApplicationWindow {
                         spacing: 4
                         Repeater {
                             model: [
-                                { icon: "🧠", title: "AI Model Hub", sub: "Manage your AI models", act: "models" },
-                                { icon: "🎙", title: "Voice Assistant", sub: "Wake word & voice settings", act: "voice" },
-                                { icon: "🎨", title: "Appearance", sub: "Accent color & display", act: "appearance" },
-                                { icon: "🛡", title: "Privacy & Security", sub: "PIN, biometrics & data", act: "security" },
-                                { icon: "ℹ", title: "About Codebeat", sub: "Version 1.0.0", act: "about" }
+                                { icon: "🧠", title: "AI Model Hub", sub: "Manage your AI models", act: "models", tint: "#1e3a8a" },
+                                { icon: "🎙", title: "Voice Assistant", sub: "Wake word & voice settings", act: "voice", tint: "#831843" },
+                                { icon: "🎨", title: "Appearance", sub: "Accent color & display", act: "appearance", tint: "#581c87" },
+                                { icon: "🛡", title: "Privacy & Security", sub: "PIN, biometrics & data", act: "security", tint: "#065f46" },
+                                { icon: "ℹ", title: "About Codebeat", sub: "Version 1.0.0", act: "about", tint: "#0c4a6e" }
                             ]
                             ItemDelegate {
                                 width: parent.width
@@ -665,7 +756,7 @@ ApplicationWindow {
                                         width: 38
                                         height: 38
                                         radius: 19
-                                        color: "#12233a"
+                                        color: modelData.tint ? modelData.tint : "#12233a"
                                         Label {
                                             anchors.centerIn: parent
                                             text: modelData.icon
@@ -805,8 +896,16 @@ ApplicationWindow {
                             width: parent.width
                         }
                         Button {
-                            text: "Sign Out"
+                            text: "⎋  Sign Out"
                             width: parent.width
+                            implicitHeight: 48
+                            background: Rectangle {
+                                radius: 16
+                                gradient: Gradient {
+                                    GradientStop { position: 0.0; color: "#7c3aed" }
+                                    GradientStop { position: 1.0; color: "#db2777" }
+                                }
+                            }
                             onClicked: {
                                 client.signOut();
                                 gotoSettings();
@@ -845,14 +944,36 @@ ApplicationWindow {
                     y: 14
                     spacing: 12
 
-                    Label {
-                        text: (client.statusData.greetingName ? client.statusData.greetingName
-                                                              : (client.statusData.greeting ? client.statusData.greeting : "Codebeat")) + " 👋"
-                        color: "#e8f6ff"
-                        font.pixelSize: 24
-                        font.bold: true
-                        wrapMode: Text.Wrap
+                    Rectangle {
                         Layout.fillWidth: true
+                        radius: 18
+                        color: "#0b1220"
+                        border.color: window.accent
+                        border.width: 1.5
+                        implicitHeight: greetCol.implicitHeight + 28
+                        Column {
+                            id: greetCol
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 4
+                            Label {
+                                text: (client.statusData.greetingName ? client.statusData.greetingName
+                                                                      : (client.statusData.greeting ? client.statusData.greeting : "Codebeat")) + " 👋"
+                                color: "#e8f6ff"
+                                font.pixelSize: 21
+                                font.bold: true
+                                wrapMode: Text.Wrap
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+                            Label {
+                                text: client.statusData.greetingName ? "What would you like to do today?" : ""
+                                color: "#7e93ad"
+                                font.pixelSize: 13
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                            }
+                        }
                     }
                     Label {
                         text: client.statusData.briefing ? client.statusData.briefing : ""
@@ -861,33 +982,84 @@ ApplicationWindow {
                         Layout.fillWidth: true
                     }
 
-                    // Big voice orb
-                    Item {
-                        Layout.fillWidth: true
-                        implicitHeight: 150
-                        Rectangle {
-                            anchors.centerIn: parent
-                            width: 150
-                            height: 150
-                            radius: 75
-                            color: "transparent"
-                            border.color: window.accent
-                            border.width: 2
-                            opacity: client.recording ? 0.9 : 0.3
-                            SequentialAnimation on opacity {
-                                running: client.recording
-                                loops: Animation.Infinite
-                                NumberAnimation { to: 0.15; duration: 700 }
-                                NumberAnimation { to: 0.9; duration: 700 }
+                    // Big voice orb flanked by waveform bars (mockup layout)
+                    Row {
+                        Layout.alignment: Qt.AlignHCenter
+                        spacing: 10
+                        Repeater {
+                            model: 10
+                            Item {
+                                width: 6
+                                height: 64
+                                Rectangle {
+                                    anchors.bottom: parent.bottom
+                                    x: 1
+                                    width: 4
+                                    radius: 2
+                                    height: (client.recording || client.voiceLoopActive)
+                                            ? (window.waveHeights[index] ? window.waveHeights[index] : 8)
+                                            : 8 + ((index * 7) % 20)
+                                    color: Qt.hsla(0.52 - (index / 23) * 0.2, 0.9, 0.62, 1)
+                                }
                             }
                         }
-                        RoundButton {
-                            anchors.centerIn: parent
-                            width: 116
-                            height: 116
-                            text: "🎙"
-                            font.pixelSize: 44
-                            onClicked: gotoSection(voicePage, "voice")
+                        Item {
+                            width: 124
+                            height: 124
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 124
+                                height: 124
+                                radius: 62
+                                color: "transparent"
+                                border.color: window.accent
+                                border.width: 2
+                                opacity: client.recording ? 0.9 : 0.35
+                                SequentialAnimation on opacity {
+                                    running: client.recording
+                                    loops: Animation.Infinite
+                                    NumberAnimation { to: 0.15; duration: 700 }
+                                    NumberAnimation { to: 0.9; duration: 700 }
+                                }
+                            }
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: 104
+                                height: 104
+                                radius: 52
+                                gradient: Gradient {
+                                    GradientStop { position: 0.0; color: "#0e7490" }
+                                    GradientStop { position: 0.55; color: "#1d4ed8" }
+                                    GradientStop { position: 1.0; color: "#7c3aed" }
+                                }
+                                Label {
+                                    anchors.centerIn: parent
+                                    text: "🎙︎"
+                                    font.pixelSize: 46
+                                    color: "white"
+                                }
+                                MouseArea {
+                                    anchors.fill: parent
+                                    onClicked: gotoSection(voicePage, "voice")
+                                }
+                            }
+                        }
+                        Repeater {
+                            model: 10
+                            Item {
+                                width: 6
+                                height: 64
+                                Rectangle {
+                                    anchors.bottom: parent.bottom
+                                    x: 1
+                                    width: 4
+                                    radius: 2
+                                    height: (client.recording || client.voiceLoopActive)
+                                            ? (window.waveHeights[23 - index] ? window.waveHeights[23 - index] : 8)
+                                            : 8 + (((9 - index) * 7) % 20)
+                                    color: Qt.hsla(0.52 - ((23 - index) / 23) * 0.2, 0.9, 0.62, 1)
+                                }
+                            }
                         }
                     }
                     Label {
@@ -895,26 +1067,6 @@ ApplicationWindow {
                         color: "#7e93ad"
                         font.pixelSize: 12
                         Layout.alignment: Qt.AlignHCenter
-                    }
-                    Row {
-                        visible: client.recording || client.voiceLoopActive
-                        Layout.alignment: Qt.AlignHCenter
-                        spacing: 3
-                        Repeater {
-                            model: 24
-                            Item {
-                                width: 6
-                                height: 36
-                                Rectangle {
-                                    anchors.bottom: parent.bottom
-                                    x: 1
-                                    width: 4
-                                    radius: 2
-                                    height: window.waveHeights[index] ? window.waveHeights[index] * 0.8 : 6
-                                    color: Qt.hsla(0.52 - (index / 23) * 0.2, 0.9, 0.62, 1)
-                                }
-                            }
-                        }
                     }
 
                     // Feature tiles
@@ -1005,11 +1157,24 @@ ApplicationWindow {
                             anchors.fill: parent
                             anchors.margins: 12
                             spacing: 6
-                            Label {
-                                text: "RECENT ACTIVITY"
-                                color: window.accent
-                                font.pixelSize: 11
-                                font.bold: true
+                            RowLayout {
+                                width: parent.width
+                                Label {
+                                    text: "RECENT ACTIVITY"
+                                    color: window.accent
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                    Layout.fillWidth: true
+                                }
+                                Label {
+                                    text: "View All ›"
+                                    color: window.accent
+                                    font.pixelSize: 11
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        onClicked: gotoList()
+                                    }
+                                }
                             }
                             Label {
                                 text: "No conversations yet"
@@ -1570,6 +1735,23 @@ ApplicationWindow {
                                 width: parent.width
                                 spacing: 0
                                 Item { Layout.fillWidth: modelData.role === "user" }
+                                Item {
+                                    visible: modelData.role !== "user"
+                                    Layout.alignment: Qt.AlignTop
+                                    implicitWidth: visible ? 34 : 0
+                                    implicitHeight: 34
+                                    Rectangle {
+                                        anchors.fill: parent
+                                        radius: 17
+                                        color: "#12233a"
+                                        clip: true
+                                        Image {
+                                            anchors.fill: parent
+                                            source: "codebeat_icon.png"
+                                            fillMode: Image.PreserveAspectCrop
+                                        }
+                                    }
+                                }
                                 Rectangle {
                                     id: bubbleRect
                                     radius: 12
@@ -1698,53 +1880,68 @@ ApplicationWindow {
                     Layout.leftMargin: 12
                     Layout.rightMargin: 12
                 }
-                RowLayout {
+                Rectangle {
                     Layout.fillWidth: true
                     Layout.margins: 10
-                    spacing: 8
-                    TextField {
-                        id: composer
-                        Layout.fillWidth: true
-                        placeholderText: "Ask me anything…"
-                        text: client.composerText
-                        onTextEdited: {
-                            if (text !== client.composerText)
-                                client.composerText = text;
+                    implicitHeight: 52
+                    radius: 26
+                    color: "#0d1420"
+                    border.color: "#00d8ff"
+                    border.width: 1.2
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 6
+                        anchors.rightMargin: 6
+                        spacing: 4
+                        RoundButton {
+                            text: "📎"
+                            enabled: client.connected && !client.busy
+                            onClicked: filePicker.open()
+                            ToolTip.text: "Send file to PC"
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
                         }
-                        onAccepted: sendBtn.clicked()
-                        background: Rectangle {
-                            color: "#0d1420"
-                            radius: 22
-                            border.color: "#00d8ff"
-                            border.width: 1.2
+                        TextField {
+                            id: composer
+                            Layout.fillWidth: true
+                            placeholderText: "Message Codebeat…"
+                            text: client.composerText
+                            onTextEdited: {
+                                if (text !== client.composerText)
+                                    client.composerText = text;
+                            }
+                            onAccepted: sendBtn.clicked()
+                            background: Rectangle { color: "transparent" }
                         }
-                    }
-                    RoundButton {
-                        text: "📎"
-                        enabled: client.connected && !client.busy
-                        onClicked: filePicker.open()
-                        ToolTip.text: "Send file to PC"
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 600
-                    }
-                    MicButton {}
-                    RoundButton {
-                        text: "🔊"
-                        enabled: client.connected && !client.busy
-                        onClicked: {
-                            var t = lastAssistantText();
-                            if (t)
-                                client.speakText(t);
+                        MicButton {}
+                        RoundButton {
+                            text: "🔊"
+                            enabled: client.connected && !client.busy
+                            onClicked: {
+                                var t = lastAssistantText();
+                                if (t)
+                                    client.speakText(t);
+                            }
+                            ToolTip.text: "Speak last reply"
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 600
                         }
-                        ToolTip.text: "Speak last reply"
-                        ToolTip.visible: hovered
-                        ToolTip.delay: 600
-                    }
-                    RoundButton {
-                        id: sendBtn
-                        text: "↑"
-                        enabled: !client.busy
-                        onClicked: client.sendMessage(composer.text)
+                        RoundButton {
+                            id: sendBtn
+                            text: "↑"
+                            enabled: !client.busy
+                            implicitWidth: 42
+                            implicitHeight: 42
+                            background: Rectangle {
+                                radius: 21
+                                gradient: Gradient {
+                                    GradientStop { position: 0.0; color: "#2563eb" }
+                                    GradientStop { position: 1.0; color: "#7c3aed" }
+                                }
+                                opacity: parent.enabled ? 1.0 : 0.45
+                            }
+                            onClicked: client.sendMessage(composer.text)
+                        }
                     }
                 }
             }
@@ -1909,6 +2106,11 @@ ApplicationWindow {
                         Button {
                             text: "Shell " + (index + 1)
                             highlighted: client.terminalSession === ("shell" + (index + 1))
+                            background: Rectangle {
+                                radius: 18
+                                color: client.terminalSession === ("shell" + (index + 1)) ? "#164e63" : "#0d1420"
+                                border.color: client.terminalSession === ("shell" + (index + 1)) ? "#22d3ee" : "#1e2a3a"
+                            }
                             onClicked: client.switchTerminalSession("shell" + (index + 1))
                         }
                     }
@@ -2153,9 +2355,9 @@ ApplicationWindow {
                         Gauge {
                             Layout.fillWidth: true
                             accentColor: "#facc15"
-                            value: 0
-                            centerText: "🔋"
-                            label: client.systemData.battery ? client.systemData.battery : "PC battery"
+                            value: window.batteryPct() >= 0 ? window.batteryPct() / 100 : 0
+                            centerText: window.batteryPct() >= 0 ? window.batteryPct() + "%" : "🔋"
+                            label: "BATTERY"
                         }
                         Gauge {
                             Layout.fillWidth: true
@@ -2192,8 +2394,10 @@ ApplicationWindow {
                                 font.bold: true
                             }
                             Label {
-                                text: "↓  " + window.fmtBytes(client.systemData.netRxBytes) +
-                                      " received    ↑  " + window.fmtBytes(client.systemData.netTxBytes) + " sent"
+                                text: client.systemData.rxPerSec !== undefined
+                                      ? "↑  " + window.fmtBytes(client.systemData.txPerSec) + "/s    ↓  " + window.fmtBytes(client.systemData.rxPerSec) + "/s"
+                                      : "↓  " + window.fmtBytes(client.systemData.netRxBytes) +
+                                        " received    ↑  " + window.fmtBytes(client.systemData.netTxBytes) + " sent"
                                 color: "#e6edf3"
                                 width: parent.width
                             }

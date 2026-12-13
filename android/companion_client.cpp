@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QPointer>
 #include <QtConcurrentRun>
 #include <QDir>
@@ -1133,6 +1134,21 @@ void CompanionClient::refreshSystem() {
         const auto doc = QJsonDocument::fromJson(body, &err);
         if (err.error == QJsonParseError::NoError && doc.isObject()) {
             systemData_ = doc.object().toVariantMap();
+            const qint64 rx = systemData_.value(QStringLiteral("netRxBytes"), qint64(-1)).toLongLong();
+            const qint64 tx = systemData_.value(QStringLiteral("netTxBytes"), qint64(-1)).toLongLong();
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            if (prevNetRx_ >= 0 && prevNetMs_ > 0 && nowMs > prevNetMs_ && rx >= prevNetRx_) {
+                const double dt = double(nowMs - prevNetMs_) / 1000.0;
+                systemData_.insert(QStringLiteral("rxPerSec"),
+                                   qint64(double(rx - prevNetRx_) / dt));
+                systemData_.insert(QStringLiteral("txPerSec"),
+                                   qint64(double(tx - prevNetTx_) / dt));
+            }
+            if (rx >= 0) {
+                prevNetRx_ = rx;
+                prevNetTx_ = tx;
+                prevNetMs_ = nowMs;
+            }
             emit systemDataChanged();
         }
     });
