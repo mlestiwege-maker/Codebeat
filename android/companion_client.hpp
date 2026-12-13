@@ -174,6 +174,14 @@ signals:
 private:
     void beginRecording();
     void fetchStatus();
+    QString cacheFilePath() const;
+    void loadCache();
+    void saveCache() const;
+    void queueOffline(const QString& text);
+    void flushPending();
+    void sendNextPending(const QString& convId);
+    void sendChatRequest(const QString& text, bool appendLocal,
+                         std::function<void(bool, const QString&)> done);
     void onDiscoveryDatagram();
     void voiceLoopStep();
     void pollCommands();
@@ -215,6 +223,10 @@ private:
     bool speakNextReply_{false};
     std::function<void(const QString&)> voiceResultCallback_;
     QVariantMap systemData_;
+    QVariantList cachedConversations_;
+    QMap<QString, QVariantList> cachedMessages_;
+    QMap<QString, QVariantList> pendingMessages_;
+    bool flushingPending_{false};
     qint64 prevNetRx_{-1};
     qint64 prevNetTx_{-1};
     qint64 prevNetMs_{0};

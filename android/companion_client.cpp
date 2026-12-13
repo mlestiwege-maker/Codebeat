@@ -4,6 +4,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QtConcurrentRun>
 #include <QDir>
 #include <QDirIterator>
@@ -106,6 +107,10 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
     pinHash_ = settings.value(QStringLiteral("pinHash")).toString();
     pinSet_ = !pinHash_.isEmpty();
     locked_ = pinSet_;
+    loadCache();
+    if (!cachedConversations_.isEmpty()) {
+        conversations_ = cachedConversations_;
+    }
 
     // Poll for PC-issued phone commands (find-my-phone ring) while paired.
     pollTimer_ = new QTimer(this);
@@ -180,7 +185,9 @@ void CompanionClient::onDiscoveryDatagram() {
             const int second = octets.at(1).toInt(&ok);
             isTailnet = ok && second >= 64 && second <= 127;
         }
-        if (!isTailnet && discovered != pcUrl_) {
+        // Adopt only while disconnected: once a session is up, keep the
+        // working endpoint (avoid flapping when multiple beacons exist).
+        if (!connected_ && !isTailnet && discovered != pcUrl_) {
             setPcUrl(discovered);
             setStatus(QStringLiteral("Found Codebeat on this network: %1").arg(discovered));
         }
@@ -297,6 +304,7 @@ void CompanionClient::connectToServer() {
             setBusy(false);
             refreshConversations();
             refreshStatus();
+            flushPending();
         } else {
             setConnected(false);
             fail(QStringLiteral("Could not reach %1 (HTTP %2) — check address, token and that Codebeat is running")
@@ -337,14 +345,46 @@ void CompanionClient::refreshConversations() {
             }
         }
         conversations_ = list;
+        cachedConversations_ = list;
+        saveCache();
         emit conversationsChanged();
     });
 }
 
 QVariantList CompanionClient::turnsFromHtml(const QString& html) const {
     QVariantList out;
+    // Restore code fences: the PC markdown renderer emits fenced blocks as
+    // styled <div> elements (background #0b1220, Monospace, <br>-joined,
+    // &nbsp; spaces). Convert them back to ``` markers so the QML bubble
+    // parser renders code boxes + chips for history messages too.
+    QString processed = html;
+    {
+        static const QRegularExpression fenceRx(
+            QStringLiteral("<(?:div|p)[^>]*background-color:\\s*#0b1220[^>]*>(.*?)</(?:div|p)>"),
+            QRegularExpression::DotMatchesEverythingOption |
+                QRegularExpression::CaseInsensitiveOption);
+        int offset = 0;
+        QRegularExpressionMatch match;
+        while ((match = fenceRx.match(processed, offset)).hasMatch()) {
+            QString body = match.captured(1);
+            body.replace(QRegularExpression(QStringLiteral("<br\\s*/?>")),
+                         QStringLiteral("\n"));
+            body.replace(QStringLiteral("&nbsp;"), QStringLiteral(" "));
+            body.replace(QChar(0xA0), QLatin1Char(' '));
+            body.replace(QRegularExpression(QStringLiteral("<[^>]+>")), QString{});
+            body.replace(QStringLiteral("&lt;"), QStringLiteral("<"));
+            body.replace(QStringLiteral("&gt;"), QStringLiteral(">"));
+            body.replace(QStringLiteral("&quot;"), QStringLiteral("\""));
+            body.replace(QStringLiteral("&#39;"), QStringLiteral("'"));
+            body.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
+            const QString replacement = QStringLiteral("\n```\n") + body.trimmed() +
+                                        QStringLiteral("\n```\n");
+            processed.replace(match.capturedStart(), match.capturedLength(), replacement);
+            offset = match.capturedStart() + replacement.size();
+        }
+    }
     QTextDocument doc;
-    doc.setHtml(html);
+    doc.setHtml(processed);
     // Turn labels normally start a paragraph, but a turn appended at the
     // document end can glue onto the previous block ("...)You: ..."), which
     // the line-based split below would miss. Force a line break before any
@@ -398,6 +438,17 @@ void CompanionClient::openConversation(const QString& id) {
     }
     activeConversationId_ = id;
     emit activeConversationIdChanged();
+    if (!connected_) {
+        if (cachedMessages_.contains(id)) {
+            messages_ = cachedMessages_.value(id);
+            emit messagesChanged();
+            emit conversationOpened();
+            setStatus(QStringLiteral("Offline copy — reconnect to sync freshest"));
+        } else {
+            setStatus(QStringLiteral("Offline — no saved copy of this chat yet"));
+        }
+        return;
+    }
     setBusy(true);
     QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/conversations/") + id));
     req.setTransferTimeout(30000);
@@ -407,8 +458,16 @@ void CompanionClient::openConversation(const QString& id) {
         const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         reply->deleteLater();
         setBusy(false);
+        const QString openedId = activeConversationId_;
         if (code != 200) {
-            fail(QStringLiteral("Failed to open conversation (HTTP %1)").arg(code));
+            if (cachedMessages_.contains(openedId)) {
+                messages_ = cachedMessages_.value(openedId);
+                emit messagesChanged();
+                emit conversationOpened();
+                setStatus(QStringLiteral("Offline copy — reconnect to sync freshest"));
+            } else {
+                fail(QStringLiteral("Failed to open conversation (HTTP %1)").arg(code));
+            }
             return;
         }
         QJsonParseError err;
@@ -418,6 +477,8 @@ void CompanionClient::openConversation(const QString& id) {
             return;
         }
         messages_ = turnsFromHtml(doc.object().value(QStringLiteral("html")).toString());
+        cachedMessages_.insert(openedId, messages_);
+        saveCache();
         emit messagesChanged();
         emit conversationOpened();
     });
@@ -483,13 +544,38 @@ void CompanionClient::sendMessage(const QString& text) {
         return;
     }
     if (!connected_) {
-        setStatus(QStringLiteral("Connect to your PC first"));
+        queueOffline(trimmed);
         return;
     }
-    messages_.append(QVariantMap{{QStringLiteral("role"), QStringLiteral("user")},
-                                 {QStringLiteral("text"), trimmed}});
-    emit messagesChanged();
-    setComposerText(QString{});
+    sendChatRequest(trimmed, true, [this](bool ok, const QString& replyText) {
+        if (ok) {
+            const bool loopSpeak = speakNextReply_;
+            speakNextReply_ = false;
+            if (speakReplies_ || loopSpeak) {
+                speakText(replyText);
+            }
+            if (voiceLoopActive_) {
+                const int delay = loopSpeak ? qMin(12000, 700 + int(replyText.size()) * 70) : 700;
+                QTimer::singleShot(delay, this, &CompanionClient::voiceLoopStep);
+            }
+        } else {
+            speakNextReply_ = false;
+            if (voiceLoopActive_) {
+                QTimer::singleShot(1500, this, &CompanionClient::voiceLoopStep);
+            }
+        }
+    });
+}
+
+void CompanionClient::sendChatRequest(const QString& text, bool appendLocal,
+                                      std::function<void(bool, const QString&)> done) {
+    const QString trimmed = text.trimmed();
+    if (appendLocal) {
+        messages_.append(QVariantMap{{QStringLiteral("role"), QStringLiteral("user")},
+                                     {QStringLiteral("text"), trimmed}});
+        emit messagesChanged();
+        setComposerText(QString{});
+    }
     setBusy(true);
     setStatus(QStringLiteral("Codebeat is thinking…"));
 
@@ -499,7 +585,7 @@ void CompanionClient::sendMessage(const QString& text) {
     QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/chat")));
     req.setTransferTimeout(240000);  // local LLM generation can take a while
     QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, done, trimmed]() {
         const QByteArray data = reply->readAll();
         const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         reply->deleteLater();
@@ -515,9 +601,8 @@ void CompanionClient::sendMessage(const QString& text) {
                                                                           : serverErr)}});
             emit messagesChanged();
             setStatus(QStringLiteral("Reply failed"));
-            if (voiceLoopActive_) {
-                speakNextReply_ = false;
-                QTimer::singleShot(1500, this, &CompanionClient::voiceLoopStep);
+            if (done) {
+                done(false, QString{});
             }
             return;
         }
@@ -532,16 +617,215 @@ void CompanionClient::sendMessage(const QString& text) {
                                      {QStringLiteral("text"), replyText}});
         emit messagesChanged();
         setStatus(QStringLiteral("✓ Connected to Codebeat"));
+        // Offline cache: remember this conversation + messages on the phone.
+        if (!convId.isEmpty()) {
+            cachedMessages_.insert(convId, messages_);
+            bool found = false;
+            for (auto& entry : cachedConversations_) {
+                auto map = entry.toMap();
+                if (map.value(QStringLiteral("id")).toString() == convId) {
+                    map.insert(QStringLiteral("updatedAt"),
+                               QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+                    entry = map;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                cachedConversations_.prepend(
+                    QVariantMap{{QStringLiteral("id"), convId},
+                                {QStringLiteral("title"), trimmed.left(32)},
+                                {QStringLiteral("updatedAt"),
+                                 QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                                {QStringLiteral("pinned"), false},
+                                {QStringLiteral("folder"), QString{}}});
+            }
+            saveCache();
+        }
         refreshConversations();
-        const bool loopSpeak = speakNextReply_;
-        speakNextReply_ = false;
-        if (speakReplies_ || loopSpeak) {
-            speakText(replyText);
+        if (done) {
+            done(true, replyText);
         }
-        if (voiceLoopActive_) {
-            const int delay = loopSpeak ? qMin(12000, 700 + int(replyText.size()) * 70) : 700;
-            QTimer::singleShot(delay, this, &CompanionClient::voiceLoopStep);
+    });
+}
+
+QString CompanionClient::cacheFilePath() const {
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) +
+           QStringLiteral("/offline_cache.json");
+}
+
+void CompanionClient::loadCache() {
+    QFile f(cacheFilePath());
+    if (!f.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    QJsonParseError err;
+    const auto doc = QJsonDocument::fromJson(f.readAll(), &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return;
+    }
+    const auto obj = doc.object();
+    cachedConversations_ = obj.value(QStringLiteral("conversations")).toArray().toVariantList();
+    const QJsonObject messagesObj = obj.value(QStringLiteral("messages")).toObject();
+    for (auto it = messagesObj.begin(); it != messagesObj.end(); ++it) {
+        cachedMessages_.insert(it.key(), it.value().toArray().toVariantList());
+    }
+    const QJsonObject pendingObj = obj.value(QStringLiteral("pending")).toObject();
+    for (auto it = pendingObj.begin(); it != pendingObj.end(); ++it) {
+        pendingMessages_.insert(it.key(), it.value().toArray().toVariantList());
+    }
+}
+
+void CompanionClient::saveCache() const {
+    QJsonObject messagesObj;
+    for (auto it = cachedMessages_.begin(); it != cachedMessages_.end(); ++it) {
+        messagesObj.insert(it.key(), QJsonArray::fromVariantList(it.value()));
+    }
+    QJsonObject pendingObj;
+    for (auto it = pendingMessages_.begin(); it != pendingMessages_.end(); ++it) {
+        pendingObj.insert(it.key(), QJsonArray::fromVariantList(it.value()));
+    }
+    const QJsonObject root{{QStringLiteral("conversations"),
+                            QJsonArray::fromVariantList(cachedConversations_)},
+                           {QStringLiteral("messages"), messagesObj},
+                           {QStringLiteral("pending"), pendingObj}};
+    const QString path = cacheFilePath();
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        f.close();
+    }
+}
+
+void CompanionClient::queueOffline(const QString& text) {
+    QString convId = activeConversationId_;
+    if (convId.isEmpty()) {
+        convId = QStringLiteral("local-%1")
+                     .arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
+        cachedConversations_.prepend(
+            QVariantMap{{QStringLiteral("id"), convId},
+                        {QStringLiteral("title"), text.left(32)},
+                        {QStringLiteral("updatedAt"),
+                         QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                        {QStringLiteral("pinned"), false},
+                        {QStringLiteral("folder"), QString{}}});
+        conversations_ = cachedConversations_;
+        emit conversationsChanged();
+        activeConversationId_ = convId;
+        emit activeConversationIdChanged();
+        messages_.clear();
+    }
+    messages_.append(QVariantMap{{QStringLiteral("role"), QStringLiteral("user")},
+                                 {QStringLiteral("text"), text}});
+    emit messagesChanged();
+    pendingMessages_[convId].append(QVariantMap{{QStringLiteral("text"), text}});
+    cachedMessages_.insert(convId, messages_);
+    saveCache();
+    setComposerText(QString{});
+    setStatus(QStringLiteral("Offline — saved on phone, will send when your PC is back"));
+}
+
+void CompanionClient::flushPending() {
+    if (!connected_ || flushingPending_ || voiceLoopActive_) {
+        return;
+    }
+    QString convId;
+    for (auto it = pendingMessages_.begin(); it != pendingMessages_.end(); ++it) {
+        if (!it.value().isEmpty()) {
+            convId = it.key();
+            break;
         }
+    }
+    if (convId.isEmpty()) {
+        return;
+    }
+    if (convId.startsWith(QStringLiteral("local-"))) {
+        QString title = QStringLiteral("New Chat");
+        for (const auto& entry : cachedConversations_) {
+            if (entry.toMap().value(QStringLiteral("id")).toString() == convId) {
+                title = entry.toMap().value(QStringLiteral("title")).toString();
+                break;
+            }
+        }
+        const QJsonObject body{{QStringLiteral("title"), title}};
+        QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/conversations")));
+        req.setTransferTimeout(20000);
+        QNetworkReply* reply = nam_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+        connect(reply, &QNetworkReply::finished, this, [this, reply, convId]() {
+            const QByteArray data = reply->readAll();
+            const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            reply->deleteLater();
+            QJsonParseError err;
+            const auto doc = QJsonDocument::fromJson(data, &err);
+            const QString realId =
+                (err.error == QJsonParseError::NoError && doc.isObject())
+                    ? doc.object().value(QStringLiteral("id")).toString()
+                    : QString{};
+            if (code != 200 || realId.isEmpty()) {
+                setStatus(QStringLiteral("Offline queue: could not create conversation yet"));
+                return;
+            }
+            pendingMessages_.insert(realId, pendingMessages_.take(convId));
+            if (cachedMessages_.contains(convId)) {
+                cachedMessages_.insert(realId, cachedMessages_.take(convId));
+            }
+            for (auto& entry : cachedConversations_) {
+                auto map = entry.toMap();
+                if (map.value(QStringLiteral("id")).toString() == convId) {
+                    map.insert(QStringLiteral("id"), realId);
+                    entry = map;
+                }
+            }
+            for (auto& entry : conversations_) {
+                auto map = entry.toMap();
+                if (map.value(QStringLiteral("id")).toString() == convId) {
+                    map.insert(QStringLiteral("id"), realId);
+                    entry = map;
+                }
+            }
+            if (activeConversationId_ == convId) {
+                activeConversationId_ = realId;
+                emit activeConversationIdChanged();
+            }
+            saveCache();
+            emit conversationsChanged();
+            sendNextPending(realId);
+        });
+        return;
+    }
+    sendNextPending(convId);
+}
+
+void CompanionClient::sendNextPending(const QString& convId) {
+    auto queue = pendingMessages_.value(convId);
+    if (queue.isEmpty() || !connected_) {
+        flushingPending_ = false;
+        return;
+    }
+    flushingPending_ = true;
+    const QString text = queue.first().toMap().value(QStringLiteral("text")).toString();
+    queue.removeFirst();
+    pendingMessages_.insert(convId, queue);
+    saveCache();
+
+    if (activeConversationId_ != convId) {
+        activeConversationId_ = convId;
+        emit activeConversationIdChanged();
+    }
+    if (cachedMessages_.contains(convId)) {
+        messages_ = cachedMessages_.value(convId);
+        emit messagesChanged();
+    }
+    sendChatRequest(text, false, [this, convId, text](bool ok, const QString&) {
+        flushingPending_ = false;
+        if (!ok) {
+            pendingMessages_[convId].prepend(QVariantMap{{QStringLiteral("text"), text}});
+            saveCache();
+            setStatus(QStringLiteral("Offline again — message kept queued"));
+            return;
+        }
+        flushPending();
     });
 }
 

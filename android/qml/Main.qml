@@ -68,18 +68,22 @@ ApplicationWindow {
             stack.push(homePage);
     }
     function gotoList() {
-        popTo(3);
+        // Normalize from ANY origin (settings/home/sections/chat):
+        // collapse to depth 2 (home), then push the list.
+        popTo(2);
         if (currentName() === "settings")
             stack.push(homePage);
         if (currentName() === "home")
             stack.push(chatListPage);
     }
     function gotoChat() {
+        if (currentName() === "chat")
+            return;
+        popTo(2);
         if (currentName() === "settings")
             stack.push(homePage);
         if (currentName() === "home")
             stack.push(chatListPage);
-        popTo(3);
         if (currentName() !== "chat")
             stack.push(chatPage);
     }
@@ -265,7 +269,7 @@ ApplicationWindow {
         font.pixelSize: 11
         background: Rectangle { color: "#0a0f18" }
         TabButton {
-            text: "⌂ Home"
+            text: "🏠 Home"
             onClicked: gotoHome()
         }
         TabButton {
@@ -358,14 +362,21 @@ ApplicationWindow {
             anchors.fill: parent
             clip: true
         ColumnLayout {
-            width: lockScroll.availableWidth - 60
-            x: 30
-            y: 36
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.leftMargin: 30
+            anchors.rightMargin: 30
+            anchors.topMargin: 36
             spacing: 10
             Image {
                 source: "codebeat_icon.png"
                 width: 64
                 height: 64
+                Layout.preferredWidth: 64
+                Layout.preferredHeight: 64
+                Layout.maximumWidth: 64
+                Layout.maximumHeight: 64
                 fillMode: Image.PreserveAspectFit
                 Layout.alignment: Qt.AlignHCenter
             }
@@ -519,6 +530,10 @@ ApplicationWindow {
                 source: "codebeat_icon.png"
                 width: 190
                 height: 190
+                Layout.preferredWidth: 190
+                Layout.preferredHeight: 190
+                Layout.maximumWidth: 190
+                Layout.maximumHeight: 190
                 fillMode: Image.PreserveAspectFit
                 Layout.alignment: Qt.AlignHCenter
             }
@@ -939,9 +954,13 @@ ApplicationWindow {
                 anchors.fill: parent
                 clip: true
                 ColumnLayout {
-                    width: homeScroll.availableWidth - 28
-                    x: 14
-                    y: 14
+                    id: homeCol
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    anchors.topMargin: 14
                     spacing: 12
 
                     Rectangle {
@@ -980,14 +999,17 @@ ApplicationWindow {
                         color: "#7e93ad"
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
+                        // Cap layout contribution: unwrapped implicit width
+                        // (~900px) would blow out the column width.
+                        Layout.maximumWidth: homeScroll.availableWidth - 28
                     }
 
                     // Big voice orb flanked by waveform bars (mockup layout)
                     Row {
                         Layout.alignment: Qt.AlignHCenter
-                        spacing: 10
+                        spacing: 6
                         Repeater {
-                            model: 10
+                            model: 8
                             Item {
                                 width: 6
                                 height: 64
@@ -1045,7 +1067,7 @@ ApplicationWindow {
                             }
                         }
                         Repeater {
-                            model: 10
+                            model: 8
                             Item {
                                 width: 6
                                 height: 64
@@ -1056,7 +1078,7 @@ ApplicationWindow {
                                     radius: 2
                                     height: (client.recording || client.voiceLoopActive)
                                             ? (window.waveHeights[23 - index] ? window.waveHeights[23 - index] : 8)
-                                            : 8 + (((9 - index) * 7) % 20)
+                                            : 8 + (((7 - index) * 7) % 20)
                                     color: Qt.hsla(0.52 - ((23 - index) / 23) * 0.2, 0.9, 0.62, 1)
                                 }
                             }
@@ -1660,6 +1682,10 @@ ApplicationWindow {
                         source: "codebeat_icon.png"
                         width: 38
                         height: 38
+                        Layout.preferredWidth: 38
+                        Layout.preferredHeight: 38
+                        Layout.maximumWidth: 38
+                        Layout.maximumHeight: 38
                         fillMode: Image.PreserveAspectFit
                     }
                     Column {
@@ -1772,6 +1798,12 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         anchors.margins: 8
                                         spacing: 6
+                                        Label {
+                                            id: plainText
+                                            visible: false
+                                            text: modelData.text
+                                            font.pixelSize: 14
+                                        }
                                         Repeater {
                                             model: window.parseSegments(modelData.text)
                                             Column {
@@ -1784,11 +1816,6 @@ ApplicationWindow {
                                                     wrapMode: Text.Wrap
                                                     width: parent.width
                                                     font.pixelSize: 14
-                                                }
-                                                Label {
-                                                    id: plainText
-                                                    visible: false
-                                                    text: modelData.text
                                                 }
                                                 Rectangle {
                                                     visible: modelData.code
@@ -1843,6 +1870,7 @@ ApplicationWindow {
                             }
                             Row {
                                 visible: modelData.role === "assistant" && window.hasCode(modelData.text)
+                                height: visible ? 32 : 0
                                 spacing: 8
                                 Button {
                                     text: "▶ Run"
@@ -2318,9 +2346,12 @@ ApplicationWindow {
                 anchors.fill: parent
                 clip: true
                 ColumnLayout {
-                    width: sysScroll.availableWidth - 28
-                    x: 14
-                    y: 14
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    anchors.topMargin: 14
                     spacing: 14
                     RowLayout {
                         Layout.fillWidth: true
