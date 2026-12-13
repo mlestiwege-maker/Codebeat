@@ -1704,6 +1704,12 @@ void CompanionClient::signOut() {
 
 void CompanionClient::recordAndTranscribe() {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
+    // Manual toggle (chat mic): tap again while recording to finish,
+    // transcribe into the composer, and let the user press Send.
+    if (recording_ && !voiceResultCallback_) {
+        finishCapture();
+        return;
+    }
     if (busy_) {
         return;
     }
@@ -1806,7 +1812,11 @@ void CompanionClient::captureTick() {
         }
     }
     captureElapsedMs_ += 100;
-    if (captureElapsedMs_ >= 6000 || (hadSpeech_ && silenceTicks_ >= 8)) {
+    // Voice loop segments auto-end (6s cap / silence); manual chat recording
+    // runs until the user taps stop again (60s safety cap).
+    const int capMs = voiceResultCallback_ ? 6000 : 60000;
+    if (captureElapsedMs_ >= capMs ||
+        (voiceResultCallback_ && hadSpeech_ && silenceTicks_ >= 8)) {
         finishCapture();
     }
 #endif

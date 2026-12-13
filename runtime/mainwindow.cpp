@@ -1176,8 +1176,10 @@ QString MainWindow::resolvePythonBin() const {
     const QStringList candidates = {
         rootDir + "/.venv/bin/python",
         rootDir + "/.venv/bin/python3",
+        rootDir + "/.venv/bin/python3.13",
         rootDir + "/../.venv/bin/python",
         rootDir + "/../.venv/bin/python3",
+        rootDir + "/../.venv/bin/python3.13",
     };
     for (const QString& candidate : candidates) {
         if (QFileInfo::exists(candidate) && QFileInfo(candidate).isExecutable()) {
@@ -2653,13 +2655,24 @@ void MainWindow::speakText(const QString& text, bool force) {
         QFile::setPermissions(ttsFile.fileName(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     }
 
-    const QString piperBinCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/piper");
-    const QString piperPyCandidate = codebeatRootDir() + QStringLiteral("/.venv/bin/python3");
-    const QString piperBin = QFileInfo::exists(piperBinCandidate)
-                                 ? piperBinCandidate
-                                 : (QFileInfo::exists(piperPyCandidate)
-                                        ? piperPyCandidate
-                                        : QStringLiteral("piper"));
+    QString piperBin = QStringLiteral("piper");
+    {
+        const QString rootDir = codebeatRootDir();
+        const QStringList piperCandidates = {
+            rootDir + QStringLiteral("/.venv/bin/piper"),
+            rootDir + QStringLiteral("/.venv/bin/python3"),
+            rootDir + QStringLiteral("/.venv/bin/python3.13"),
+            rootDir + QStringLiteral("/.venv/bin/python"),
+            rootDir + QStringLiteral("/../.venv/bin/python3"),
+            rootDir + QStringLiteral("/../.venv/bin/python3.13"),
+        };
+        for (const QString& candidate : piperCandidates) {
+            if (QFileInfo::exists(candidate) && QFileInfo(candidate).isExecutable()) {
+                piperBin = candidate;
+                break;
+            }
+        }
+    }
     speechProc->start("bash", {
         "-lc",
         ttsScript,
@@ -3075,17 +3088,36 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
     requestVoiceRoleBadgeRefresh();
     pushNotification("Voice: " + normalized);
 
-    current_send_from_voice_ = true;
+    // Manual mic capture (push-to-talk buttons): leave the transcript in
+    // the input box for the user to review and send themselves. Wake-word
+    // voice commands take a separate path and still execute immediately.
+    current_send_from_voice_ = false;
     setHeroVisible(false);  // show the conversation the reply lands in
     if (navSidebar_ != nullptr) {
         navSidebar_->setActiveItem(QStringLiteral("chat"));
     }
-    onSend();
+    if (chatView_ != nullptr) {
+        chatView_->append(
+            "<span style='color:#7fffcf;'>Codebeat:</span> Transcript ready in the box — press Send when ready, Sir.");
+    }
+    if (input_ != nullptr) {
+        input_->setFocus();
+        input_->moveCursor(QTextCursor::End);
+    }
 }
 
 void MainWindow::startVoiceCapture() {
     if (voiceCaptureInProgress_) {
-        chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> Voice capture already in progress...");
+        // Toggle behaviour: second tap finishes recording -> transcribe ->
+        // text lands in the input box for the user to review and send.
+        if (activeVoiceProcess_ != nullptr &&
+            activeVoiceProcess_->state() == QProcess::Running) {
+            activeVoiceProcess_->write("{\"command\":\"stop\"}\n");
+            activeVoiceProcess_->waitForBytesWritten(500);
+            if (chatView_ != nullptr) {
+                chatView_->append("<span style='color:#7fffcf;'>Codebeat:</span> Finishing transcription...");
+            }
+        }
         return;
     }
 
@@ -3094,14 +3126,14 @@ void MainWindow::startVoiceCapture() {
     auto* proc = new QProcess(this);
     proc->setWorkingDirectory(rootDir);
     auto env = QProcessEnvironment::systemEnvironment();
-    env.insert("CODEBEAT_VOICE_ONCE_TIMEOUT_S", "12");
+    env.insert("CODEBEAT_VOICE_ONCE_TIMEOUT_S", "60");
     proc->setProcessEnvironment(env);
     activeVoiceProcess_ = proc;
     voiceCaptureInProgress_ = true;
 
     if (voiceButton_ != nullptr) {
         voiceButton_->setEnabled(false);
-        voiceButton_->setText("🎙 ...");
+        voiceButton_->setText("⏹ STOP");
     }
     updateVoiceModeBadge();
 
@@ -8363,8 +8395,14 @@ void MainWindow::startSyncServer() {
                 QProcess proc;
                 proc.start(python,
                            {QStringLiteral("-c"),
-                            QStringLiteral("import whisper,sys; m=whisper.load_model(sys.argv[2]); "
-                                           "print(m.transcribe(sys.argv[1], fp16=False, verbose=False)['text'].strip())"),
+                            QStringLiteral("import whisper,sys,collections\n"
+                                           "m=whisper.load_model(sys.argv[2])\n"
+                                           "t=m.transcribe(sys.argv[1], fp16=False, verbose=False)['text'].strip()\n"
+                                           "w=t.split()\n"
+                                           "if len(w)>=8:\n"
+                                           "    top=collections.Counter(x.lower().strip('.,!?') for x in w).most_common(1)[0]\n"
+                                           "    if top[1]/len(w)>0.55: t=''\n"
+                                           "print(t)"),
                             path, model});
                 if (!proc.waitForStarted(5000) || !proc.waitForFinished(120000)) {
                     proc.kill();

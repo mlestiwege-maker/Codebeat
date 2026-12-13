@@ -143,6 +143,16 @@ class Recognizer:
             ),
         )
         text = (result.get("text") or "").strip()
+        # Silence/noise hallucination guard: Whisper repeats one token
+        # ("no no no...") on near-silent room tone. Drop those.
+        words = text.split()
+        if len(words) >= 8:
+            from collections import Counter
+            top_word, top_count = Counter(w.lower().strip(".,!?") for w in words).most_common(1)[0]
+            if top_word and top_count / len(words) > 0.55:
+                return ""
+        if rms < 0.004:
+            return ""
         # Whisper loves splitting the wake word; put it back together so
         # downstream wake matching sees one token. (Fuzzy matching in the
         # GUI covers the remaining mis-hearings like "Clickobeat".)
@@ -302,6 +312,7 @@ def main():
         return ""
 
     exit_code = 0
+    stop_requested = False
     control_buf = b""
     while True:
         # Control channel (pause/resume) without blocking audio reads.
@@ -326,6 +337,10 @@ def main():
                         if cmd == "pause":
                             paused = True
                             log("paused")
+                        elif cmd == "stop":
+                            # Manual stop (push-to-talk toggle): flush the
+                            # current segment through transcription and exit.
+                            stop_requested = True
                         elif cmd == "resume":
                             paused = False
                             seg.frames = []
@@ -333,6 +348,11 @@ def main():
                             seg.above = seg.below = 0
                             seg.pre_roll.clear()
                             log("resumed")
+
+        if stop_requested:
+            result = handle_utterance(seg.flush())
+            exit_code = 0 if result else 4
+            break
 
         raw = read_exact(stream, FRAME_BYTES)
         if raw is None:

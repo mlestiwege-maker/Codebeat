@@ -971,8 +971,7 @@ ApplicationWindow {
                             anchors.margins: 14
                             spacing: 4
                             Label {
-                                text: (client.statusData.greetingName ? client.statusData.greetingName
-                                                                      : (client.statusData.greeting ? client.statusData.greeting : "Codebeat")) + " 👋"
+                                text: (client.statusData.greeting ? client.statusData.greeting : "Codebeat") + " 👋"
                                 color: "#e8f6ff"
                                 font.pixelSize: 21
                                 font.bold: true
@@ -981,7 +980,7 @@ ApplicationWindow {
                                 horizontalAlignment: Text.AlignHCenter
                             }
                             Label {
-                                text: client.statusData.greetingName ? "What would you like to do today?" : ""
+                                text: client.statusData.greeting ? "What would you like to do today?" : ""
                                 color: "#7e93ad"
                                 font.pixelSize: 13
                                 width: parent.width
