@@ -318,9 +318,9 @@ ApplicationWindow {
         repeat: true
         onTriggered: {
             var a = [];
-            var amp = client.recording ? 1.0 : 0.35;
+            var amp = client.recording ? (0.25 + client.voiceLevel * 1.3) : 0.35;
             for (var i = 0; i < 24; ++i)
-                a.push(4 + Math.random() * 36 * amp);
+                a.push(Math.min(40, 4 + Math.random() * 36 * amp));
             window.waveHeights = a;
         }
     }

@@ -10,8 +10,9 @@
 
 QT_BEGIN_NAMESPACE
 class QAudioOutput;
+class QAudioSource;
+class QBuffer;
 class QMediaPlayer;
-class QMediaRecorder;
 class QTimer;
 class QUdpSocket;
 QT_END_NAMESPACE
@@ -54,6 +55,7 @@ class CompanionClient final : public QObject {
     Q_PROPERTY(QString browsePath READ browsePath NOTIFY filesChanged)
     Q_PROPERTY(QString fileViewerText READ fileViewerText NOTIFY fileViewerChanged)
     Q_PROPERTY(QString fileViewerTitle READ fileViewerTitle NOTIFY fileViewerChanged)
+    Q_PROPERTY(double voiceLevel READ voiceLevel NOTIFY voiceLevelChanged)
     Q_PROPERTY(bool supportsAudio READ supportsAudio CONSTANT)
 
 public:
@@ -81,6 +83,7 @@ public:
     bool pinSet() const { return pinSet_; }
     bool splashVisible() const { return splashVisible_; }
     bool recording() const { return recording_; }
+    double voiceLevel() const { return voiceLevel_; }
     bool voiceLoopActive() const { return voiceLoopActive_; }
     QVariantMap systemData() const { return systemData_; }
     QVariantList modelsList() const { return modelsList_; }
@@ -162,6 +165,7 @@ signals:
     void pinSetChanged();
     void splashVisibleChanged();
     void recordingChanged();
+    void voiceLevelChanged();
     void voiceLoopActiveChanged();
     void systemDataChanged();
     void modelsChanged();
@@ -173,6 +177,8 @@ signals:
 
 private:
     void beginRecording();
+    void captureTick();
+    void finishCapture();
     void fetchStatus();
     QString cacheFilePath() const;
     void loadCache();
@@ -221,6 +227,7 @@ private:
     bool recording_{false};
     bool voiceLoopActive_{false};
     bool speakNextReply_{false};
+    double voiceLevel_{0.0};
     std::function<void(const QString&)> voiceResultCallback_;
     QVariantMap systemData_;
     QVariantList cachedConversations_;
@@ -248,7 +255,14 @@ private:
     QUdpSocket* discoverySocket_{nullptr};
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
-    QMediaRecorder* recorder_{nullptr};
+    QAudioSource* audioSource_{nullptr};
+    QBuffer* recordBuffer_{nullptr};
+    QTimer* captureTimer_{nullptr};
+    QByteArray recordBytes_;
+    qsizetype recordPos_{0};
+    int captureElapsedMs_{0};
+    int silenceTicks_{0};
+    bool hadSpeech_{false};
     QMediaPlayer* player_{nullptr};
     QAudioOutput* audioOutput_{nullptr};
 #endif

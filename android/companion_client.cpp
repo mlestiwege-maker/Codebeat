@@ -35,11 +35,13 @@
 #endif
 
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
+#include <QAudioDevice>
 #include <QAudioOutput>
+#include <QAudioSource>
+#include <QBuffer>
 #include <QCoreApplication>
-#include <QMediaFormat>
+#include <QMediaDevices>
 #include <QMediaPlayer>
-#include <QMediaRecorder>
 #include <QPermission>
 #endif
 
@@ -87,14 +89,13 @@ QByteArray makeRingToneWav() {
 
 CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
-    // Qt 6.10 QMediaRecorder always records from the default audio input
-    // (the old setAudioInput(QAudioInput*) API was removed).
-    recorder_ = new QMediaRecorder(this);
-    // Android's MediaRecorder has no WAV output; MPEG4/AAC is universally
-    // supported there and PC-side Whisper (ffmpeg) decodes it fine.
-    QMediaFormat format(QMediaFormat::MPEG4);
-    format.setAudioCodec(QMediaFormat::AudioCodec::AAC);
-    recorder_->setMediaFormat(format);
+    // Recording is done with QAudioSource PCM capture (see beginRecording):
+    // MediaRecorder codec/container failures on some devices made the old
+    // path silently produce nothing ('Recording failed' with no audio).
+    recordBuffer_ = new QBuffer(this);
+    captureTimer_ = new QTimer(this);
+    captureTimer_->setInterval(100);
+    connect(captureTimer_, &QTimer::timeout, this, &CompanionClient::captureTick);
     audioOutput_ = new QAudioOutput(this);
     player_ = new QMediaPlayer(this);
     player_->setAudioOutput(audioOutput_);
@@ -1391,8 +1392,11 @@ void CompanionClient::stopVoiceLoop() {
     voiceResultCallback_ = nullptr;
     speakNextReply_ = false;
 #if defined(CODEBEAT_HAS_MULTIMEDIA)
-    if (recorder_ != nullptr && recorder_->recorderState() == QMediaRecorder::RecordingState) {
-        recorder_->stop();
+    if (captureTimer_ != nullptr) {
+        captureTimer_->stop();
+    }
+    if (audioSource_ != nullptr) {
+        audioSource_->stop();
     }
     if (recording_) {
         recording_ = false;
@@ -1730,52 +1734,181 @@ void CompanionClient::beginRecording() {
     if (busy_) {
         return;
     }
-    const QString path = QStandardPaths::writableLocation(QStandardPaths::TempLocation) +
-                         QStringLiteral("/codebeat_phone_rec.m4a");
-    recorder_->setOutputLocation(QUrl::fromLocalFile(path));
+    if (audioSource_ == nullptr) {
+        QAudioFormat fmt;
+        fmt.setSampleRate(16000);
+        fmt.setChannelCount(1);
+        fmt.setSampleFormat(QAudioFormat::Int16);
+        audioSource_ = new QAudioSource(QMediaDevices::defaultAudioInput(), fmt, this);
+    }
+    recordBuffer_->close();
+    recordBuffer_->setData(QByteArray{});
+    recordBuffer_->open(QIODevice::WriteOnly);
+    recordBytes_.clear();
+    recordPos_ = 0;
+    captureElapsedMs_ = 0;
+    silenceTicks_ = 0;
+    hadSpeech_ = false;
+    voiceLevel_ = 0.0;
+    emit voiceLevelChanged();
     setBusy(true);
-    setStatus(QStringLiteral("🎙 Listening… speak now (6s)"));
-    recorder_->record();
+    setStatus(QStringLiteral("🎙 Listening… speak now"));
+    audioSource_->start(recordBuffer_);
     recording_ = true;
     emit recordingChanged();
-    QTimer::singleShot(6000, this, [this, path]() {
-        recorder_->stop();
-        QFile f(path);
-        if (!f.open(QIODevice::ReadOnly)) {
-            fail(QStringLiteral("Recording failed"));
+    captureTimer_->start();
+#else
+    setStatus(QStringLiteral("Audio recording is not available in this build"));
+#endif
+}
+
+void CompanionClient::captureTick() {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    if (!recording_) {
+        return;
+    }
+    const QByteArray all = recordBuffer_->data();
+    if (all.size() > recordPos_) {
+        const QByteArray chunk = all.mid(recordPos_);
+        recordPos_ = all.size();
+        recordBytes_ += chunk;
+        double sumSq = 0.0;
+        int samples = 0;
+        if (audioSource_ != nullptr &&
+            audioSource_->format().sampleFormat() == QAudioFormat::Float) {
+            const float* samplesPtr = reinterpret_cast<const float*>(chunk.constData());
+            const int n = chunk.size() / int(sizeof(float));
+            for (int i = 0; i < n; ++i) {
+                const double v = double(samplesPtr[i]);
+                sumSq += v * v;
+                ++samples;
+            }
+        } else {
+            const qint16* samplesPtr = reinterpret_cast<const qint16*>(chunk.constData());
+            const int n = chunk.size() / int(sizeof(qint16));
+            for (int i = 0; i < n; ++i) {
+                const double v = double(samplesPtr[i]) / 32768.0;
+                sumSq += v * v;
+                ++samples;
+            }
+        }
+        const double rms = samples > 0 ? std::sqrt(sumSq / samples) : 0.0;
+        const double level = qMin(1.0, rms * 6.0);
+        if (std::abs(level - voiceLevel_) > 0.03) {
+            voiceLevel_ = level;
+            emit voiceLevelChanged();
+        }
+        if (rms > 0.02) {
+            hadSpeech_ = true;
+            silenceTicks_ = 0;
+        } else if (hadSpeech_) {
+            ++silenceTicks_;
+        }
+    }
+    captureElapsedMs_ += 100;
+    if (captureElapsedMs_ >= 6000 || (hadSpeech_ && silenceTicks_ >= 8)) {
+        finishCapture();
+    }
+#endif
+}
+
+void CompanionClient::finishCapture() {
+#if defined(CODEBEAT_HAS_MULTIMEDIA)
+    if (captureTimer_ != nullptr) {
+        captureTimer_->stop();
+    }
+    if (audioSource_ != nullptr) {
+        audioSource_->stop();
+    }
+    if (recording_) {
+        recording_ = false;
+        emit recordingChanged();
+    }
+    if (voiceLevel_ != 0.0) {
+        voiceLevel_ = 0.0;
+        emit voiceLevelChanged();
+    }
+    const QAudioFormat fmt = audioSource_ != nullptr ? audioSource_->format() : QAudioFormat{};
+    const int channels = qMax(1, fmt.channelCount());
+    const int rate = fmt.sampleRate() > 0 ? fmt.sampleRate() : 16000;
+    QByteArray pcm;
+    if (fmt.sampleFormat() == QAudioFormat::Float) {
+        const float* samplesPtr = reinterpret_cast<const float*>(recordBytes_.constData());
+        const int n = recordBytes_.size() / int(sizeof(float));
+        pcm.resize(n * 2);
+        qint16* outPtr = reinterpret_cast<qint16*>(pcm.data());
+        for (int i = 0; i < n; ++i) {
+            outPtr[i] = qint16(qBound(-1.0f, samplesPtr[i], 1.0f) * 32767.0f);
+        }
+    } else {
+        pcm = recordBytes_;
+    }
+    auto dispatchEmpty = [this]() {
+        if (voiceResultCallback_) {
+            auto cb = voiceResultCallback_;
+            voiceResultCallback_ = nullptr;
+            cb(QString{});
+        }
+    };
+    if (pcm.isEmpty()) {
+        fail(QStringLiteral("Recording failed — no audio captured (check microphone permission)"));
+        dispatchEmpty();
+        return;
+    }
+    QByteArray wav;
+    wav.resize(44);
+    auto put32 = [&wav](int off, quint32 v) {
+        wav[off] = char(v & 0xff);
+        wav[off + 1] = char((v >> 8) & 0xff);
+        wav[off + 2] = char((v >> 16) & 0xff);
+        wav[off + 3] = char((v >> 24) & 0xff);
+    };
+    auto put16 = [&wav](int off, quint16 v) {
+        wav[off] = char(v & 0xff);
+        wav[off + 1] = char((v >> 8) & 0xff);
+    };
+    std::memcpy(wav.data(), "RIFF", 4);
+    put32(4, quint32(36 + pcm.size()));
+    std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
+    put32(16, 16);
+    put16(20, 1);
+    put16(22, quint16(channels));
+    put32(24, quint32(rate));
+    put32(28, quint32(rate * channels * 2));
+    put16(32, quint16(channels * 2));
+    put16(34, 16);
+    std::memcpy(wav.data() + 36, "data", 4);
+    put32(40, quint32(pcm.size()));
+    wav += pcm;
+
+    QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/stt")));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("audio/wav"));
+    req.setTransferTimeout(120000);
+    QNetworkReply* reply = nam_.post(req, wav);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, dispatchEmpty]() {
+        const QByteArray data = reply->readAll();
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        setBusy(false);
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(data, &err);
+        const QString text = doc.object().value(QStringLiteral("text")).toString().trimmed();
+        if (code != 200 || text.isEmpty()) {
+            if (voiceResultCallback_) {
+                dispatchEmpty();
+            } else {
+                fail(QStringLiteral("Transcription failed (HTTP %1)").arg(code));
+            }
             return;
         }
-        const QByteArray wav = f.readAll();
-        f.close();
-        QNetworkRequest req = authedRequest(apiUrl(QStringLiteral("/api/stt")));
-        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("audio/wav"));
-        req.setTransferTimeout(120000);
-        QNetworkReply* reply = nam_.post(req, wav);
-        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-            const QByteArray data = reply->readAll();
-            const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            reply->deleteLater();
-            setBusy(false);
-            QJsonParseError err;
-            const auto doc = QJsonDocument::fromJson(data, &err);
-            const QString text = doc.object().value(QStringLiteral("text")).toString().trimmed();
-            if (code != 200 || text.isEmpty()) {
-                fail(QStringLiteral("Transcription failed (HTTP %1)").arg(code));
-                return;
-            }
-            if (recording_) {
-                recording_ = false;
-                emit recordingChanged();
-            }
-            if (voiceResultCallback_) {
-                auto cb = voiceResultCallback_;
-                voiceResultCallback_ = nullptr;
-                cb(text);
-            } else {
-                setComposerText(text);
-                setStatus(QStringLiteral("✓ Heard you — review, then tap Send"));
-            }
-        });
+        if (voiceResultCallback_) {
+            auto cb = voiceResultCallback_;
+            voiceResultCallback_ = nullptr;
+            cb(text);
+        } else {
+            setComposerText(text);
+            setStatus(QStringLiteral("✓ Heard you — review, then tap Send"));
+        }
     });
 #else
     setStatus(QStringLiteral("Audio recording is not available in this build"));
