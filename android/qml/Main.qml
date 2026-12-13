@@ -481,6 +481,7 @@ ApplicationWindow {
                 wrapMode: Text.Wrap
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
+                Layout.minimumHeight: 34
             }
         }
     }
@@ -980,7 +981,7 @@ ApplicationWindow {
                                 horizontalAlignment: Text.AlignHCenter
                             }
                             Label {
-                                text: client.statusData.greeting ? "What would you like to do today?" : ""
+                                text: "What would you like to do today?"
                                 color: "#7e93ad"
                                 font.pixelSize: 13
                                 width: parent.width
@@ -989,13 +990,17 @@ ApplicationWindow {
                         }
                     }
                     Label {
-                        text: client.statusData.briefing ? client.statusData.briefing : ""
+                        text: client.statusData.briefing ? client.statusData.briefing
+                                                         : "Offline — showing your saved chats. Reconnect to sync."
                         color: "#7e93ad"
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                         // Cap layout contribution: unwrapped implicit width
                         // (~900px) would blow out the column width.
                         Layout.maximumWidth: homeScroll.availableWidth - 28
+                        // Reserve the online height so tiles don't jump when
+                        // the briefing arrives or disappears offline.
+                        Layout.minimumHeight: 54
                     }
 
                     // Big voice orb flanked by waveform bars (mockup layout)
@@ -1167,7 +1172,7 @@ ApplicationWindow {
                         radius: 12
                         color: "#0d1420"
                         border.color: "#1e2a3a"
-                        implicitHeight: recentCol.implicitHeight + 24
+                        implicitHeight: Math.max(recentCol.implicitHeight + 24, 150)
                         Column {
                             id: recentCol
                             anchors.fill: parent
@@ -1275,7 +1280,7 @@ ApplicationWindow {
                         radius: 12
                         color: "#0d1420"
                         border.color: "#1e2a3a"
-                        implicitHeight: remCol.implicitHeight + 24
+                        implicitHeight: Math.max(remCol.implicitHeight + 24, 78)
                         Column {
                             id: remCol
                             anchors.fill: parent
