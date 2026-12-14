@@ -84,7 +84,16 @@ TasksPanel::TasksPanel(QWidget* parent) : QWidget(parent) {
     dueEdit_ = new QDateTimeEdit(left);
     dueEdit_->setCalendarPopup(true);
     dueEdit_->setDisplayFormat(QStringLiteral("yyyy-MM-dd HH:mm"));
-    dueEdit_->setDateTime(QDateTime(QDate::currentDate().addDays(1), QTime(9, 0)));
+    {
+        // Default to TODAY 09:00 (tomorrow if already past): users setting an
+        // alarm for later today only change the time, so a tomorrow-default
+        // date silently puts the alarm a day late.
+        QDateTime def(QDate::currentDate(), QTime(9, 0));
+        if (def <= QDateTime::currentDateTime()) {
+            def = def.addDays(1);
+        }
+        dueEdit_->setDateTime(def);
+    }
     dueEdit_->setStyleSheet(
         QString("QDateTimeEdit { background-color: rgba(13,20,32,220); color: %1; border: 1px solid rgba(255,255,255,36); border-radius: 9px; padding: 4px 10px; font-family: 'Segoe UI'; font-size: 12px; }"
                 "QDateTimeEdit:focus { border: 1px solid %2; }")
@@ -102,7 +111,15 @@ TasksPanel::TasksPanel(QWidget* parent) : QWidget(parent) {
         if (text.isEmpty()) {
             return;
         }
-        emit addTaskRequested(text, dueEdit_->dateTime().toSecsSinceEpoch());
+        QDateTime due = dueEdit_->dateTime();
+        const QDateTime now = QDateTime::currentDateTime();
+        // A stale/past picker date (e.g. panel left open overnight) must not
+        // create an instantly-OVERDUE task: roll to the same time tomorrow.
+        while (due <= now) {
+            due = due.addDays(1);
+        }
+        dueEdit_->setDateTime(due);
+        emit addTaskRequested(text, due.toSecsSinceEpoch());
         taskText_->clear();
         taskText_->setFocus();
     };

@@ -5110,6 +5110,87 @@ QString MainWindow::generateAssistantReply(const QString& rawText) {
         return "Waiting for confirmation. Reply 'yes' or 'no'.";
     }
 
+    // Alarms: "set an alarm for 13:00 today for lunch", "alarm at 1pm tomorrow".
+    // Previously unparsed — fell through to generic task creation with a
+    // default date, so alarms landed on the wrong day or showed OVERDUE.
+    if (lowered.contains(QStringLiteral("alarm"))) {
+        const auto now = QDateTime::currentDateTime();
+        qint64 due = -1;
+        bool rolled = false;
+        bool saysTomorrow = lowered.contains(QStringLiteral("tomorrow"));
+
+        static const QRegularExpression inRx(QStringLiteral("\\bin\\s+(\\d+)\\s+(minutes?|hours?)\\b"));
+        const auto inMatch = inRx.match(lowered);
+        if (inMatch.hasMatch()) {
+            const int n = inMatch.captured(1).toInt();
+            if (n > 0) {
+                due = now.toSecsSinceEpoch() + (inMatch.captured(2).startsWith(QLatin1Char('h')) ? n * 3600 : n * 60);
+            }
+        }
+        if (due < 0) {
+            static const QRegularExpression timeRx(QStringLiteral("\\b(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm)?\\b"));
+            auto it = timeRx.globalMatch(lowered);
+            while (due < 0 && it.hasNext()) {
+                const auto m = it.next();
+                const bool hasMinutes = !m.captured(2).isEmpty();
+                const bool hasAmPm = !m.captured(3).isEmpty();
+                if (!hasMinutes && !hasAmPm) {
+                    continue;  // bare numbers in the label are not times
+                }
+                int h = m.captured(1).toInt();
+                const int min = hasMinutes ? m.captured(2).toInt() : 0;
+                if (hasAmPm && m.captured(3) == QStringLiteral("pm") && h < 12) {
+                    h += 12;
+                } else if (hasAmPm && m.captured(3) == QStringLiteral("am") && h == 12) {
+                    h = 0;
+                }
+                if (h < 0 || h > 23 || min < 0 || min > 59) {
+                    continue;
+                }
+                QDateTime target(now.date(), QTime(h, min));
+                if (saysTomorrow) {
+                    target = target.addDays(1);
+                }
+                if (target <= now) {
+                    target = target.addDays(1);
+                    rolled = true;
+                }
+                due = target.toSecsSinceEpoch();
+            }
+        }
+        if (due > 0) {
+            QString label = text;
+            static const QRegularExpression timeStripRx(
+                QStringLiteral("\\b\\d{1,2}(?:[:.]\\d{2})?\\s*(am|pm)?\\b"));
+            label.remove(timeStripRx);
+            static const QRegularExpression phraseRx(
+                QStringLiteral("\\b(set|create|add|put)\\b|\\b(an?|the)?\\s*alarm\\b|\\b(today|tomorrow)\\b|\\bin\\s+\\d+\\s+(minutes?|hours?)\\b"));
+            label.remove(phraseRx);
+            label.replace(QRegularExpression(R"([\p{P}\s]+)"), QStringLiteral(" "));
+            label = label.trimmed();
+            while (label.startsWith(QStringLiteral("for ")) || label.startsWith(QStringLiteral("at ")) ||
+                   label.startsWith(QStringLiteral("to "))) {
+                label = label.section(QLatin1Char(' '), 1).trimmed();
+            }
+            if (label.isEmpty()) {
+                label = QStringLiteral("Alarm");
+            }
+            if (!label.isEmpty()) {
+                label[0] = label[0].toUpper();
+            }
+            reminders_.push_back({label, due, false});
+            saveReminders();
+            const auto dt = QDateTime::fromSecsSinceEpoch(due);
+            const QString dayWord = (saysTomorrow || rolled) ? QStringLiteral("tomorrow") : QStringLiteral("today");
+            QString reply = QStringLiteral("Alarm set for %1 at %2, Sir: %3")
+                                .arg(dayWord, dt.toString(QStringLiteral("HH:mm")), label);
+            if (rolled && !saysTomorrow) {
+                reply += QStringLiteral(" (today's time has passed, so tomorrow)");
+            }
+            return reply;
+        }
+    }
+
     bool handled = false;
     const auto taskReply = tryHandleSystemTask(inferredIntent.isEmpty() ? text : inferredIntent, handled);
     if (handled) {
