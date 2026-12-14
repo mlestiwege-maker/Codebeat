@@ -450,7 +450,7 @@ void SettingsPage::setWhisperModel(const QString& model) {
         return;
     }
     whisperCombo_->blockSignals(true);
-    whisperCombo_->setCurrentText(model.isEmpty() ? QStringLiteral("tiny.en") : model);
+    whisperCombo_->setCurrentText(model.isEmpty() ? QStringLiteral("base.en") : model);
     whisperCombo_->blockSignals(false);
 }
 

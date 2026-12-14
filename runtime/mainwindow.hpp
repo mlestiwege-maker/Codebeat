@@ -379,7 +379,7 @@ private:
     QTimer* standbyQueueTimer_{nullptr};
     int voiceReplyAckIndex_{0};
     bool standby_arm_command_window_{false};
-    int wake_command_window_secs_{8};
+    int wake_command_window_secs_{12};
     qint64 wake_command_until_epoch_secs_{0};
     bool voice_owner_mode_enabled_{true};
     bool voice_owner_profile_required_for_critical_{true};
@@ -393,6 +393,8 @@ private:
     QString last_voice_label_{"unknown"};
     QString last_voice_role_{"unknown"};
     bool current_send_from_voice_{false};
+    bool pending_from_voice_{false};
+    bool queued_from_voice_{false};
     bool voice_identity_refresh_in_progress_{false};
     bool voice_identity_refresh_pending_{false};
     bool voice_output_enabled_{true};

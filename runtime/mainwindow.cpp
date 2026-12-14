@@ -1135,6 +1135,27 @@ void MainWindow::loadWakeAliases() {
                             "okay codebeat", "hello friend"}) {
         addAlias(QString::fromLatin1(def));
     }
+
+    // Follow-up window after a wake word (CODEBEAT_WAKE_WINDOW_SECONDS).
+    QString rawWindow = qEnvironmentVariable("CODEBEAT_WAKE_WINDOW_SECONDS").trimmed();
+    if (rawWindow.isEmpty()) {
+        QFile f(codebeatRootDir() + "/.env");
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            while (!f.atEnd()) {
+                const auto line = QString::fromUtf8(f.readLine()).trimmed();
+                if (line.startsWith("CODEBEAT_WAKE_WINDOW_SECONDS=")) {
+                    rawWindow = line.mid(line.indexOf('=') + 1).trimmed();
+                    rawWindow.remove('"');
+                    break;
+                }
+            }
+        }
+    }
+    bool windowOk = false;
+    const int windowSecs = rawWindow.toInt(&windowOk);
+    if (windowOk && windowSecs >= 3) {
+        wake_command_window_secs_ = std::min(30, windowSecs);
+    }
 }
 
 QString MainWindow::ownerDisplayName() const {
@@ -1954,40 +1975,48 @@ QString MainWindow::normalizeVoiceTranscript(const QString& text) const {
     t.replace(QRegularExpression("^open terminal( app)?$"), "open terminal");
     t.replace(QRegularExpression("^search for "), "search ");
 
-    // Intent extraction from noisy/free-form ASR text.
-    const auto has = [&t](const QString& needle) { return t.contains(needle); };
+    // Intent extraction from noisy/free-form ASR text. ONLY for short,
+    // command-like utterances: contains() checks on a long question mangle
+    // it ("explain terminal locking" -> "lock"!) and swallow real questions
+    // like "tell me what you understand about multitasking".
+    const int wordCount =
+        static_cast<int>(t.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts).size());
+    if (wordCount <= 6) {
+        const auto has = [&t](const QString& needle) { return t.contains(needle); };
 
-    if ((has("voice") || has("mic") || has("microphone")) && (has("status") || has("check") || has("health"))) {
-        return "voice status";
-    }
-    if (has("lock") || has("relock")) {
-        return "lock";
-    }
-    if (has("time") && (has("what") || has("tell") || has("current"))) {
-        return "time";
-    }
-
-    if (has("terminal")) {
-        return "open terminal";
-    }
-    if (has("chrome") || (has("browser") && has("open"))) {
-        return "open chrome";
-    }
-    if ((has("vs") && has("code")) || has("visual studio code") || has("vscode")) {
-        return "open vs code";
-    }
-
-    int sidx = t.indexOf("search ");
-    if (sidx >= 0) {
-        auto q = t.mid(sidx + 7).trimmed();
-        q.replace(QRegularExpression("^[\\p{P}\\s]+|[\\p{P}\\s]+$"), "");
-        if (!q.isEmpty()) {
-            return "search " + q;
+        if ((has("voice") || has("mic") || has("microphone")) &&
+            (has("status") || has("check") || has("health"))) {
+            return "voice status";
         }
-    }
+        if (has("lock") || has("relock")) {
+            return "lock";
+        }
+        if (has("time") && (has("what") || has("tell") || has("current"))) {
+            return "time";
+        }
 
-    if (has("status")) {
-        return "status";
+        if (has("terminal")) {
+            return "open terminal";
+        }
+        if (has("chrome") || (has("browser") && has("open"))) {
+            return "open chrome";
+        }
+        if ((has("vs") && has("code")) || has("visual studio code") || has("vscode")) {
+            return "open vs code";
+        }
+
+        const int sidx = t.indexOf("search ");
+        if (sidx == 0) {
+            auto q = t.mid(sidx + 7).trimmed();
+            q.replace(QRegularExpression("^[\\p{P}\\s]+|[\\p{P}\\s]+$"), "");
+            if (!q.isEmpty()) {
+                return "search " + q;
+            }
+        }
+
+        if (has("status")) {
+            return "status";
+        }
     }
 
     if (t.startsWith("open terminal")) return "open terminal";
@@ -3122,9 +3151,17 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
     requestVoiceRoleBadgeRefresh();
     pushNotification("Voice: " + normalized);
 
+    // Wake-word phrasing through the mic button is a voice COMMAND, not
+    // dictation: "Codebeat, tell me about multitasking" executes hands-free
+    // and the reply is spoken. Plain dictation (no wake word) still lands
+    // in the box below for the user to review and send themselves.
+    if (isWakePhrase(heard)) {
+        handleStandbyTranscript(heard);
+        return;
+    }
+
     // Manual mic capture (push-to-talk buttons): leave the transcript in
-    // the input box for the user to review and send themselves. Wake-word
-    // voice commands take a separate path and still execute immediately.
+    // the input box for the user to review and send themselves.
     current_send_from_voice_ = false;
     setHeroVisible(false);  // show the conversation the reply lands in
     if (navSidebar_ != nullptr) {
@@ -3132,7 +3169,8 @@ void MainWindow::finalizeVoiceCapture(QProcess* proc, int exitCode, QProcess::Ex
     }
     if (chatView_ != nullptr) {
         chatView_->append(
-            "<span style='color:#7fffcf;'>Codebeat:</span> Transcript ready in the box — press Send when ready, Sir.");
+            "<span style='color:#7fffcf;'>Codebeat:</span> Transcript ready in the box — press Send when ready, Sir. "
+            "(Or just say “Hey Codebeat, …” any time, hands-free — no button needed.)");
     }
     if (input_ != nullptr) {
         input_->setFocus();
@@ -3881,15 +3919,56 @@ void MainWindow::handleStandbyTranscript(const QString& rawText) {
     standby_arm_command_window_ = false;
     QString command = normalized;
     if (heardWakeWord) {
-        const QString stripped = stripWakePrefix(rawText.trimmed());
-        const QString strippedNormalized = normalizeVoiceTranscript(stripped);
-        if (!strippedNormalized.trimmed().isEmpty()) {
-            command = strippedNormalized;
+        // stripWakePrefix only handles a LEADING wake word. Users also say
+        // "good morning, Codebeat, tell me about multitasking" (wake word
+        // mid-sentence) — leaving it in made the greeting intent swallow
+        // the whole question. Remove every wake-alias occurrence anywhere,
+        // longest first so "hey codebeat" wins over bare "codebeat".
+        QString cleaned = rawText;
+        QStringList aliases = wake_aliases_;
+        aliases << "hey codebeat" << "okay codebeat" << "ok codebeat" << "hello codebeat"
+                << "codebeat" << "code beat";
+        std::sort(aliases.begin(), aliases.end(),
+                  [](const QString& a, const QString& b) { return a.size() > b.size(); });
+        for (const auto& alias : aliases) {
+            const QString needle = alias.trimmed();
+            if (needle.isEmpty()) {
+                continue;
+            }
+            cleaned.replace(QRegularExpression(QStringLiteral("\\b") +
+                                                   QRegularExpression::escape(needle) +
+                                                   QStringLiteral("\\b\\s*[,;:.]*\\s*"),
+                                               QRegularExpression::CaseInsensitiveOption),
+                            QStringLiteral(" "));
         }
-        // else: wake word alone (or normalization emptied it) -> arm below
-        if (stripped.trimmed().isEmpty()) {
-            command.clear();
+        cleaned = cleaned.trimmed();
+        if (cleaned == rawText.trimmed()) {
+            // Fuzzy leading wake word (misheard, e.g. "clickobeat") still
+            // handled by the token-based stripper.
+            const QString stripped = stripWakePrefix(rawText.trimmed());
+            if (stripped != rawText.trimmed()) {
+                cleaned = stripped;
+            }
         }
+        QString cleanedNorm = normalizeVoiceTranscript(cleaned).trimmed();
+        // Drop a leading greeting when a real command/question follows it:
+        // "good morning tell me about X" -> "tell me about X". A bare
+        // greeting stays, so "good morning Codebeat" still gets a greeting.
+        static const QStringList greetings = {QStringLiteral("good morning"),
+                                              QStringLiteral("good afternoon"),
+                                              QStringLiteral("good evening"),
+                                              QStringLiteral("hello"), QStringLiteral("hi"),
+                                              QStringLiteral("hey")};
+        for (const auto& g : greetings) {
+            if (cleanedNorm.startsWith(g + QLatin1Char(' '))) {
+                const QString rest = cleanedNorm.mid(g.size()).trimmed();
+                if (!rest.isEmpty()) {
+                    cleanedNorm = rest;
+                }
+                break;
+            }
+        }
+        command = cleanedNorm;
     }
 
     if (command.isEmpty()) {
@@ -3897,9 +3976,9 @@ void MainWindow::handleStandbyTranscript(const QString& rawText) {
         standby_arm_command_window_ = true;
         wake_command_until_epoch_secs_ = now + std::max(2, wake_command_window_secs_);
         if (chatView_ != nullptr) {
-            chatView_->append("<span style='color:#7fffcf;'>Codebeat:</span> Yes, sir? I'm listening...");
+            chatView_->append("<span style='color:#7fffcf;'>Codebeat:</span> Yes, Sir? I'm listening...");
         }
-        speakText("Yes, sir?");
+        speakText(QStringLiteral("Yes, Sir? I'm listening."), true);
         return;
     }
 
@@ -5419,13 +5498,101 @@ if (lowered == "charts" || lowered == "list charts") {
         return "Summary of your previous message: \"" + last_user_message_ + "\".";
     }
 
-    if (lowered.startsWith("hi") || lowered.startsWith("hello") || lowered.startsWith("hey") || lowered == "hey codebeat") {
-        const auto profile = loadProfile();
-        const auto honorific = profile.value("preferred_honorific").toString().trimmed();
-        const auto ownerName = profile.value("owner_name").toString().trimmed();
-        const auto greetingName = honorific.isEmpty() ? (ownerName.isEmpty() ? "Sir" : ownerName) : honorific;
-        return QString("Hello %1 — I’m online and ready. What should we build or solve next?")
-            .arg(greetingName);
+    // Weather: live conditions from wttr.in (free, no key). The local model
+    // has no live data and used to apologise ("check a weather app") instead
+    // of answering. Set CODEBEAT_WEATHER_LOCATION in .env for a fixed town;
+    // unset uses wttr.in's IP-based lookup.
+    if ((lowered.contains(QStringLiteral("weather")) || lowered.contains(QStringLiteral("whether"))) &&
+        (lowered.contains(QStringLiteral("today")) || lowered.contains(QStringLiteral("tomorrow")) ||
+         lowered.contains(QStringLiteral("like")) || lowered.contains(QStringLiteral("outside")) ||
+         lowered.contains(QStringLiteral("forecast")) || lowered.contains(QStringLiteral("temperature")) ||
+         lowered.contains(QStringLiteral("rain")))) {
+        const bool tomorrow = lowered.contains(QStringLiteral("tomorrow"));
+        const QString loc = qEnvironmentVariable("CODEBEAT_WEATHER_LOCATION").trimmed();
+        const QString url = QStringLiteral("https://wttr.in/%1?format=j1")
+                                .arg(QString::fromUtf8(QUrl::toPercentEncoding(loc)));
+        QProcess proc;
+        proc.start(QStringLiteral("curl"),
+                   {QStringLiteral("--silent"), QStringLiteral("--fail"),
+                    QStringLiteral("--max-time"), QStringLiteral("8"), url});
+        const auto jsonStr = [](const QJsonValue& v) -> QString {
+            if (v.isString()) {
+                return v.toString();
+            }
+            if (v.isDouble()) {
+                return QString::number(v.toDouble());
+            }
+            return {};
+        };
+        if (proc.waitForFinished(9000) && proc.exitCode() == 0) {
+            const auto doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
+            const auto root = doc.object();
+            const auto current = root.value(QStringLiteral("current_condition")).toArray();
+            const auto areas = root.value(QStringLiteral("nearest_area")).toArray();
+            if (!current.isEmpty() && current.at(0).isObject()) {
+                const auto cur = current.at(0).toObject();
+                const auto descArr = cur.value(QStringLiteral("weatherDesc")).toArray();
+                const QString desc = descArr.isEmpty() ? QStringLiteral("conditions unknown")
+                                                       : jsonStr(descArr.at(0).toObject().value(QStringLiteral("value")));
+                QString area = QStringLiteral("your area");
+                if (!areas.isEmpty() && areas.at(0).isObject()) {
+                    const auto areaArr = areas.at(0).toObject().value(QStringLiteral("areaName")).toArray();
+                    if (!areaArr.isEmpty()) {
+                        area = jsonStr(areaArr.at(0).toObject().value(QStringLiteral("value")));
+                    }
+                }
+                QString reply = QStringLiteral("In %1: %2 degrees (feels like %3), %4. Humidity %5%, wind %6 km/h.")
+                                    .arg(area,
+                                         jsonStr(cur.value(QStringLiteral("temp_C"))),
+                                         jsonStr(cur.value(QStringLiteral("FeelsLikeC"))),
+                                         desc,
+                                         jsonStr(cur.value(QStringLiteral("humidity"))),
+                                         jsonStr(cur.value(QStringLiteral("windspeedKmph"))));
+                if (tomorrow) {
+                    const auto days = root.value(QStringLiteral("weather")).toArray();
+                    if (days.size() > 1 && days.at(1).isObject()) {
+                        const auto day = days.at(1).toObject();
+                        reply += QStringLiteral(" Tomorrow: high %1 degrees, low %2 degrees.")
+                                     .arg(jsonStr(day.value(QStringLiteral("maxtempC"))),
+                                          jsonStr(day.value(QStringLiteral("mintempC"))));
+                    }
+                }
+                return reply;
+            }
+        }
+        return QStringLiteral("I couldn't reach the weather service just now, Sir. "
+                              "You can check wttr.in, or set CODEBEAT_WEATHER_LOCATION in .env to your town.");
+    }
+
+    {
+        // Pure greetings / small talk get instant Jarvis answers. The OLD
+        // startsWith("hi"/"hello"/"hey") check swallowed whole questions
+        // ("hello tell me about X" -> greeting only), and "good morning"
+        // fell through to the LLM, which answered without addressing Sir.
+        QString pure = lowered;
+        pure.replace(QRegularExpression(R"([\p{P}\s]+)"), QStringLiteral(" "));
+        pure = pure.trimmed();
+        if (pure.endsWith(QStringLiteral(" codebeat"))) {
+            pure = pure.left(pure.size() - 9).trimmed();
+        }
+        if (pure == QStringLiteral("codebeat")) {
+            pure.clear();
+        }
+        const int hour = QTime::currentTime().hour();
+        const QString timeGreeting = hour < 12 ? QStringLiteral("Good morning")
+                                     : hour < 17 ? QStringLiteral("Good afternoon")
+                                                 : QStringLiteral("Good evening");
+        if (pure == QStringLiteral("hi") || pure == QStringLiteral("hello") ||
+            pure == QStringLiteral("hey") || pure == QStringLiteral("hi there") ||
+            pure == QStringLiteral("hello there") || pure == QStringLiteral("good morning") ||
+            pure == QStringLiteral("good afternoon") || pure == QStringLiteral("good evening")) {
+            return QStringLiteral("%1, Sir. All systems nominal — how can I help?").arg(timeGreeting);
+        }
+        if (pure == QStringLiteral("how are you") || pure == QStringLiteral("how are you today") ||
+            pure == QStringLiteral("how is it going") || pure == QStringLiteral("how do you feel") ||
+            pure == QStringLiteral("how are things")) {
+            return QStringLiteral("Very well, thank you, Sir. All systems are running smoothly and I'm at your service. How can I help?");
+        }
     }
 
     if (lowered == "thanks" || lowered == "thank you" || lowered == "thx") {
@@ -9246,6 +9413,12 @@ void MainWindow::onSend() {
         return;
     }
 
+    // Capture voice-origin NOW: the reply lands asynchronously long after
+    // submitVoiceCommand set the flag, and other sends must not clobber it
+    // (that reset used to silence every voice reply).
+    pending_from_voice_ = current_send_from_voice_;
+    current_send_from_voice_ = false;
+
     chatView_->append(QString("<span style='color: #00ffff; font-weight: bold;'>You:</span> %1").arg(text));
     memory_.push("user: " + text.toStdString());
 
@@ -9293,6 +9466,7 @@ if (lowerText == "clear" || lowerText == "clear chat" || lowerText == "clear scr
         // flags the app Not Responding after a few seconds). Queue the
         // prompt; onOllamaReplyReady() submits it when the reply lands.
         queued_ollama_prompt_ = text;
+        queued_from_voice_ = pending_from_voice_;
         chatView_->append("<span style='color:#ffcc66;'>Codebeat:</span> Still working on your previous request, sir — I've queued that one.");
         input_->clear();
         focusChatInput();
@@ -9383,7 +9557,11 @@ void MainWindow::onOllamaReplyReady() {
     last_user_message_ = text;
     {
         // Jarvis addresses Sir: every spoken reply carries a short polite
-        // acknowledgement. The chat text itself is unchanged.
+        // acknowledgement. The chat text itself is unchanged. Voice-origin
+        // turns ALWAYS speak (hands-free loop); typed turns speak when
+        // voice output is on or the prompt explicitly asked for voice.
+        const bool wasFromVoice = pending_from_voice_;
+        pending_from_voice_ = false;
         current_send_from_voice_ = false;
         static const char* acks[] = {"Certainly, sir. ", "At once, sir. ",
                                      "Very good, sir. ", "Of course, sir. "};
@@ -9396,7 +9574,7 @@ void MainWindow::onOllamaReplyReady() {
                                 loweredPrompt.contains(QStringLiteral("answer out loud")) ||
                                 loweredPrompt.contains(QStringLiteral("read it out")) ||
                                 loweredPrompt.contains(QStringLiteral("speak it"));
-        speakText(ack + response, askedVoice);
+        speakText(ack + response, wasFromVoice || askedVoice);
     }
     checkReminders();
     focusChatInput();
@@ -9405,6 +9583,8 @@ void MainWindow::onOllamaReplyReady() {
     if (!queued_ollama_prompt_.trimmed().isEmpty()) {
         const QString queued = queued_ollama_prompt_;
         queued_ollama_prompt_.clear();
+        current_send_from_voice_ = queued_from_voice_;
+        queued_from_voice_ = false;
         input_->setPlainText(queued);
         onSend();
     }
