@@ -5110,6 +5110,306 @@ QString MainWindow::generateAssistantReply(const QString& rawText) {
         return "Waiting for confirmation. Reply 'yes' or 'no'.";
     }
 
+    // Schedule manager: "whats on my schedule today/tomorrow/this week",
+    // "schedule lunch at 13:00 today", "move my dentist to 14:00",
+    // "cancel the lunch alarm". Single source of truth: reminders_ (voice
+    // alarms, remind-me, the Tasks panel and .ics imports all land there).
+    {
+        const auto schedNow = QDateTime::currentDateTime();
+        const qint64 schedNowSecs = schedNow.toSecsSinceEpoch();
+        QString squashed = lowered;
+        squashed.remove(QLatin1Char('\''));
+        squashed.remove(QChar(0x2019));
+
+        auto parseDue = [&](const QString& src, bool* rolledOut) -> qint64 {
+            if (rolledOut != nullptr) {
+                *rolledOut = false;
+            }
+            const bool saysTomorrow = src.contains(QStringLiteral("tomorrow"));
+            static const QRegularExpression inRx(QStringLiteral("\\bin\\s+(\\d+)\\s+(minutes?|hours?)\\b"));
+            const auto inMatch = inRx.match(src);
+            if (inMatch.hasMatch()) {
+                const int n = inMatch.captured(1).toInt();
+                if (n > 0) {
+                    return schedNowSecs + (inMatch.captured(2).startsWith(QLatin1Char('h')) ? n * 3600 : n * 60);
+                }
+            }
+            static const QRegularExpression timeRx(QStringLiteral("\\b(\\d{1,2})(?:[:.](\\d{2}))?\\s*(am|pm)?\\b"));
+            auto it = timeRx.globalMatch(src);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                const bool hasMinutes = !m.captured(2).isEmpty();
+                const bool hasAmPm = !m.captured(3).isEmpty();
+                if (!hasMinutes && !hasAmPm) {
+                    continue;
+                }
+                int h = m.captured(1).toInt();
+                const int min = hasMinutes ? m.captured(2).toInt() : 0;
+                if (hasAmPm && m.captured(3) == QStringLiteral("pm") && h < 12) {
+                    h += 12;
+                } else if (hasAmPm && m.captured(3) == QStringLiteral("am") && h == 12) {
+                    h = 0;
+                }
+                if (h < 0 || h > 23 || min < 0 || min > 59) {
+                    continue;
+                }
+                QDateTime target(schedNow.date(), QTime(h, min));
+                if (saysTomorrow) {
+                    target = target.addDays(1);
+                }
+                if (target <= schedNow) {
+                    target = target.addDays(1);
+                    if (rolledOut != nullptr) {
+                        *rolledOut = true;
+                    }
+                }
+                return target.toSecsSinceEpoch();
+            }
+            return -1;
+        };
+
+        auto cleanLabel = [&](const QString& src) -> QString {
+            QString label = src;
+            static const QRegularExpression timeStripRx(QStringLiteral("\\b\\d{1,2}(?:[:.]\\d{2})?\\s*(am|pm)?\\b"));
+            label.remove(timeStripRx);
+            static const QRegularExpression phraseRx(
+                QStringLiteral("\\b(set|create|add|put|schedule|plan|book|move|reschedule|postpone|shift|cancel|remove|delete)\\b"
+                               "|\\b(an?|the|my)?\\s*(alarm|reminder|schedule)\\b"
+                               "|\\b(today|tomorrow)\\b|\\bin\\s+\\d+\\s+(minutes?|hours?)\\b"));
+            label.remove(phraseRx);
+            label.replace(QRegularExpression(R"([\p{P}\s]+)"), QStringLiteral(" "));
+            label = label.trimmed();
+            static const QStringList leadStops = {QStringLiteral("for "), QStringLiteral("at "),
+                                                  QStringLiteral("to "), QStringLiteral("on "),
+                                                  QStringLiteral("my "), QStringLiteral("the "),
+                                                  QStringLiteral("a "), QStringLiteral("an "),
+                                                  QStringLiteral("please ")};
+            bool stripped = true;
+            while (stripped) {
+                stripped = false;
+                for (const auto& s : leadStops) {
+                    if (label.toLower().startsWith(s)) {
+                        label = label.mid(s.size()).trimmed();
+                        stripped = true;
+                    }
+                }
+            }
+            // Trailing filler left by the removed time phrase ("lunch at 13:00" -> "lunch at").
+            static const QStringList trailStops = {QStringLiteral(" at"), QStringLiteral(" for"),
+                                                   QStringLiteral(" to"), QStringLiteral(" on")};
+            stripped = true;
+            while (stripped) {
+                stripped = false;
+                for (const auto& s : trailStops) {
+                    if (label.toLower().endsWith(s)) {
+                        label = label.left(label.size() - s.size()).trimmed();
+                        stripped = true;
+                    }
+                }
+            }
+            return label;
+        };
+
+        auto findReminder = [&](const QString& label) -> int {
+            const QString needle = label.trimmed().toLower();
+            if (needle.isEmpty()) {
+                return -1;
+            }
+            int best = -1;
+            qint64 bestKey = 0;
+            for (int i = 0; i < static_cast<int>(reminders_.size()); ++i) {
+                const QString hay = reminders_.at(static_cast<size_t>(i)).text.toLower();
+                bool hit = hay.contains(needle) || needle.contains(hay);
+                if (!hit) {
+                    for (const QString& w : needle.split(QChar(' '), Qt::SkipEmptyParts)) {
+                        if (w.size() > 2 && hay.contains(w)) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hit) {
+                    continue;
+                }
+                const qint64 d = reminders_.at(static_cast<size_t>(i)).due_epoch_secs;
+                const qint64 key = (d >= schedNowSecs) ? d : d + 4000000000LL;  // future first, nearest first
+                if (best < 0 || key < bestKey) {
+                    best = i;
+                    bestKey = key;
+                }
+            }
+            return best;
+        };
+
+        auto refreshPanelQueued = [this]() {
+            QMetaObject::invokeMethod(this, [this]() { refreshTasksPanel(); }, Qt::QueuedConnection);
+        };
+
+        const bool scheduleish = squashed.contains(QStringLiteral("alarm")) ||
+                                 squashed.contains(QStringLiteral("reminder")) ||
+                                 squashed.contains(QStringLiteral("schedule")) ||
+                                 squashed.contains(QStringLiteral("meeting")) ||
+                                 squashed.contains(QStringLiteral("appointment")) ||
+                                 squashed.contains(QStringLiteral("event")) ||
+                                 squashed.contains(QStringLiteral("task"));
+
+        // --- Cancel: "cancel my lunch alarm" / "remove the dentist" ---
+        static const QRegularExpression cancelRx(QStringLiteral("^\\s*(please\\s+)?(cancel|remove|delete)\\b"));
+        if (cancelRx.match(squashed).hasMatch()) {
+            const QString label = cleanLabel(text);
+            const int idx = findReminder(label);
+            if (idx >= 0) {
+                const QString removedText = reminders_.at(static_cast<size_t>(idx)).text;
+                reminders_.erase(reminders_.begin() + idx);
+                saveReminders();
+                refreshPanelQueued();
+                return QStringLiteral("Cancelled: %1, Sir.").arg(removedText);
+            }
+            if (scheduleish) {
+                return QStringLiteral("I couldn't find \"%1\" on your schedule, Sir. Ask \"whats on my schedule today\" to see what's booked.")
+                    .arg(label.isEmpty() ? QStringLiteral("that") : label);
+            }
+        }
+
+        // --- Move / postpone: "move my dentist to 14:00", "postpone lunch" ---
+        static const QRegularExpression moveRx(QStringLiteral("^\\s*(please\\s+)?(move|reschedule|postpone|shift)\\b"));
+        const auto moveMatch = moveRx.match(squashed);
+        if (moveMatch.hasMatch()) {
+            const QString label = cleanLabel(text);
+            const int idx = findReminder(label);
+            bool rolled = false;
+            qint64 due = parseDue(squashed, &rolled);
+            if (idx >= 0) {
+                if (due < 0 && (moveMatch.captured(2) == QStringLiteral("postpone") ||
+                                moveMatch.captured(2) == QStringLiteral("shift"))) {
+                    due = reminders_.at(static_cast<size_t>(idx)).due_epoch_secs + 86400;
+                }
+                if (due > 0) {
+                    reminders_[static_cast<size_t>(idx)].due_epoch_secs = due;
+                    reminders_[static_cast<size_t>(idx)].notified = false;
+                    saveReminders();
+                    refreshPanelQueued();
+                    const auto dt = QDateTime::fromSecsSinceEpoch(due);
+                    return QStringLiteral("Moved %1 to %2 at %3, Sir.")
+                        .arg(reminders_.at(static_cast<size_t>(idx)).text,
+                             dt.toString(QStringLiteral("yyyy-MM-dd")),
+                             dt.toString(QStringLiteral("HH:mm")));
+                }
+            } else if (!label.isEmpty() && (scheduleish || due > 0)) {
+                return QStringLiteral("I couldn't find \"%1\" on your schedule, Sir. Ask \"whats on my schedule today\" to see what's booked.")
+                    .arg(label);
+            }
+        }
+
+        // --- Set by schedule verb: "schedule lunch at 13:00 today" ---
+        // ("alarm" phrasing is handled by the dedicated block below.)
+        static const QRegularExpression setRx(QStringLiteral("^\\s*(please\\s+)?(schedule|add|plan|book|set up)\\b"));
+        const bool setShape = setRx.match(squashed).hasMatch() && !squashed.contains(QStringLiteral("alarm"));
+        if (setShape) {
+            bool rolled = false;
+            const qint64 due = parseDue(squashed, &rolled);
+            if (due > 0) {
+                QString label = cleanLabel(text);
+                if (label.isEmpty()) {
+                    label = QStringLiteral("Reminder");
+                }
+                if (!label.isEmpty()) {
+                    label[0] = label[0].toUpper();
+                }
+                for (const auto& r : reminders_) {
+                    if (r.due_epoch_secs == due && r.text.compare(label, Qt::CaseInsensitive) == 0) {
+                        return QStringLiteral("\"%1\" is already on your schedule for that time, Sir.").arg(label);
+                    }
+                }
+                reminders_.push_back({label, due, false});
+                saveReminders();
+                refreshPanelQueued();
+                const auto dt = QDateTime::fromSecsSinceEpoch(due);
+                const QString dayWord = (squashed.contains(QStringLiteral("tomorrow")) || rolled)
+                                            ? QStringLiteral("tomorrow")
+                                            : QStringLiteral("today");
+                QString reply = QStringLiteral("Scheduled for %1 at %2, Sir: %3")
+                                    .arg(dayWord, dt.toString(QStringLiteral("HH:mm")), label);
+                if (rolled && !squashed.contains(QStringLiteral("tomorrow"))) {
+                    reply += QStringLiteral(" (that time today has passed, so tomorrow)");
+                }
+                return reply;
+            }
+        }
+
+        // --- Query: "whats on my schedule today / tomorrow / this week" ---
+        const bool tomorrowQ = squashed.contains(QStringLiteral("tomorrow"));
+        const bool weekQ = squashed.contains(QStringLiteral("this week")) ||
+                           squashed.contains(QStringLiteral("coming week")) ||
+                           squashed.contains(QStringLiteral("next 7 days"));
+        const bool queryLike = squashed.contains(QStringLiteral("my schedule")) ||
+                               squashed.contains(QStringLiteral("on my schedule")) ||
+                               squashed.contains(QStringLiteral("schedule today")) ||
+                               squashed.contains(QStringLiteral("schedule tomorrow")) ||
+                               squashed.contains(QStringLiteral("schedule this week")) ||
+                               squashed.contains(QStringLiteral("agenda")) ||
+                               squashed.contains(QStringLiteral("whats on today")) ||
+                               squashed.contains(QStringLiteral("whats on tomorrow")) ||
+                               squashed.contains(QStringLiteral("what do i have today")) ||
+                               squashed.contains(QStringLiteral("what do i have tomorrow")) ||
+                               squashed.contains(QStringLiteral("whats scheduled")) ||
+                               squashed.contains(QStringLiteral("what should i do today"));
+        if (queryLike) {
+            auto itemsForDay = [&](const QDate& day) {
+                QList<Reminder> dayItems;
+                for (const auto& r : reminders_) {
+                    if (QDateTime::fromSecsSinceEpoch(r.due_epoch_secs).date() == day) {
+                        dayItems.push_back(r);
+                    }
+                }
+                std::sort(dayItems.begin(), dayItems.end(),
+                          [](const Reminder& a, const Reminder& b) { return a.due_epoch_secs < b.due_epoch_secs; });
+                return dayItems;
+            };
+            const auto lineFor = [&](const Reminder& r) {
+                const auto dt = QDateTime::fromSecsSinceEpoch(r.due_epoch_secs);
+                QString line = QStringLiteral("• %1 — %2").arg(dt.toString(QStringLiteral("HH:mm")), r.text);
+                if (r.due_epoch_secs <= schedNowSecs) {
+                    line += QStringLiteral(" (already passed)");
+                }
+                return line;
+            };
+            if (weekQ) {
+                QStringList lines;
+                for (int off = 0; off < 7; ++off) {
+                    const QDate day = schedNow.date().addDays(off);
+                    const auto items = itemsForDay(day);
+                    if (items.isEmpty()) {
+                        continue;
+                    }
+                    lines.append(QStringLiteral("%1:").arg(day.toString(QStringLiteral("ddd dd MMM"))));
+                    for (const auto& r : items) {
+                        lines.append(lineFor(r));
+                    }
+                }
+                if (lines.isEmpty()) {
+                    return QStringLiteral("Nothing scheduled this week, Sir — a clear week. Say \"schedule <thing> at <time>\" and I'll add it.");
+                }
+                return QStringLiteral("Your week ahead, Sir:\n") + lines.join(QLatin1Char('\n'));
+            }
+            const QDate day = tomorrowQ ? schedNow.date().addDays(1) : schedNow.date();
+            const auto items = itemsForDay(day);
+            const QString dayWord = tomorrowQ ? QStringLiteral("tomorrow") : QStringLiteral("today");
+            if (items.isEmpty()) {
+                return QStringLiteral("Nothing scheduled %1, Sir — %2 is clear. Say \"schedule <thing> at <time> %1\" and I'll add it.")
+                    .arg(dayWord, tomorrowQ ? QStringLiteral("tomorrow") : QStringLiteral("today"));
+            }
+            QStringList lines;
+            lines.append(QStringLiteral("%1's schedule, Sir (%2):")
+                             .arg(tomorrowQ ? QStringLiteral("Tomorrow") : QStringLiteral("Today"),
+                                  day.toString(QStringLiteral("ddd dd MMM"))));
+            for (const auto& r : items) {
+                lines.append(lineFor(r));
+            }
+            return lines.join(QLatin1Char('\n'));
+        }
+    }
+
     // Alarms: "set an alarm for 13:00 today for lunch", "alarm at 1pm tomorrow".
     // Previously unparsed — fell through to generic task creation with a
     // default date, so alarms landed on the wrong day or showed OVERDUE.
@@ -9012,6 +9312,30 @@ QString MainWindow::morningBriefingText() {
                          .arg(QDateTime::fromSecsSinceEpoch(nextDue).toString(QStringLiteral("HH:mm")), nextText));
     }
 
+    {
+        // Today's remaining agenda, so the briefing doubles as the day's plan.
+        QList<const Reminder*> todayItems;
+        for (const auto& r : reminders_) {
+            const auto dt = QDateTime::fromSecsSinceEpoch(r.due_epoch_secs);
+            if (dt.date() == QDate::currentDate() && r.due_epoch_secs > now) {
+                todayItems.push_back(&r);
+            }
+        }
+        std::sort(todayItems.begin(), todayItems.end(),
+                  [](const Reminder* a, const Reminder* b) { return a->due_epoch_secs < b->due_epoch_secs; });
+        if (todayItems.size() > 1) {
+            QStringList agenda;
+            for (const Reminder* r : todayItems) {
+                if (agenda.size() >= 4) {
+                    break;
+                }
+                agenda.append(QDateTime::fromSecsSinceEpoch(r->due_epoch_secs).toString(QStringLiteral("HH:mm")) +
+                              QStringLiteral(" ") + r->text);
+            }
+            parts.append(QStringLiteral("Today: ") + agenda.join(QStringLiteral("; ")));
+        }
+    }
+
     const int unread = static_cast<int>(notifications_.size()) - notificationsReadMark_;
     if (unread > 0) {
         parts.append(QStringLiteral("%1 unread notification(s)").arg(unread));
@@ -9643,7 +9967,9 @@ void MainWindow::onOllamaReplyReady() {
     } else {
         const auto loweredInput = text.trimmed().toLower();
         const bool reminderContext =
-            loweredInput.contains("remind") || loweredInput.contains("reminder");
+            loweredInput.contains("remind") || loweredInput.contains("reminder") ||
+            loweredInput.contains("schedule") || loweredInput.contains("agenda") ||
+            loweredInput.contains("alarm");
         if (!reminderContext) {
             if (const auto nudge = dueReminderNudge(); !nudge.isEmpty()) {
                 response += "\n\n" + nudge;
