@@ -1191,6 +1191,28 @@ QString MainWindow::ownerDisplayName() const {
     return QStringLiteral("Owner");
 }
 
+QString MainWindow::venvSitePackages() const {
+    // .venv site-packages dir (for PYTHONPATH-based interpreter fallback when
+    // the .venv/bin launchers have been deleted — see ensureVenvLaunchers).
+    const QString rootDir = codebeatRootDir();
+    const QStringList bases = {rootDir + QStringLiteral("/.venv/lib"),
+                               rootDir + QStringLiteral("/../.venv/lib")};
+    for (const QString& base : bases) {
+        const QDir lib(base);
+        if (!lib.exists()) {
+            continue;
+        }
+        const auto dirs = lib.entryInfoList({QStringLiteral("python*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QFileInfo& d : dirs) {
+            const QString sp = d.absoluteFilePath() + QStringLiteral("/site-packages");
+            if (QDir(sp).exists()) {
+                return sp;
+            }
+        }
+    }
+    return {};
+}
+
 void MainWindow::ensureVenvLaunchers() {
     // The .venv launchers (python/python3/piper) keep disappearing on this
     // machine (cleanup/antivirus interference). Recreate them at startup so
@@ -1208,13 +1230,27 @@ void MainWindow::ensureVenvLaunchers() {
     ensureLink(QStringLiteral("python3"), QStringLiteral("/usr/bin/python3"));
     ensureLink(QStringLiteral("python"), QStringLiteral("python3"));
     const QString piperScript = binDir + QStringLiteral("/piper");
-    const QString piperTtsScript = binDir + QStringLiteral("/piper-tts");
-    if (!QFileInfo::exists(piperScript) && !QFileInfo::exists(piperTtsScript)) {
+    if (QFileInfo(piperScript).isSymLink() && !QFileInfo::exists(piperScript)) {
+        QFile::remove(piperScript);  // dangling link — recreate as a real script
+    }
+    if (!QFileInfo::exists(piperScript)) {
+        // Wrapper deliberately uses the SYSTEM python + PYTHONPATH into the
+        // venv: the .venv/bin/python* launchers (and the old piper-tts
+        // shebang target) keep being deleted on this machine, and anything
+        // depending on them dies silently with exit 127.
+        const QString sitePackages = venvSitePackages();
         QFile f(piperScript);
         if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            f.write(QStringLiteral("#!/bin/sh\nexec \"%1\" -m piper \"$@\"\n")
-                        .arg(binDir + QStringLiteral("/python3"))
-                        .toUtf8());
+            if (!sitePackages.isEmpty()) {
+                f.write(QStringLiteral("#!/bin/sh\nPYTHONPATH=\"%1${PYTHONPATH:+:$PYTHONPATH}\" "
+                                       "exec /usr/bin/python3 -m piper \"$@\"\n")
+                            .arg(sitePackages)
+                            .toUtf8());
+            } else {
+                f.write(QStringLiteral("#!/bin/sh\nexec \"%1\" -m piper \"$@\"\n")
+                            .arg(binDir + QStringLiteral("/python3"))
+                            .toUtf8());
+            }
             f.close();
             QFile::setPermissions(piperScript,
                                   QFileDevice::ReadOwner | QFileDevice::WriteOwner |
@@ -1234,6 +1270,7 @@ QString MainWindow::resolvePythonBin() const {
         rootDir + "/../.venv/bin/python",
         rootDir + "/../.venv/bin/python3",
         rootDir + "/../.venv/bin/python3.13",
+        "/usr/bin/python3",
     };
     for (const QString& candidate : candidates) {
         if (QFileInfo::exists(candidate) && QFileInfo(candidate).isExecutable()) {
@@ -2635,6 +2672,7 @@ void MainWindow::speakText(const QString& text, bool force) {
         "pause_ms=\"$8\"; "
         "tts_file=\"$9\"; "
         "piper_bin=\"${10:-piper}\"; "
+        "if [[ -n \"${11:-}\" ]]; then export PYTHONPATH=\"${11}:${PYTHONPATH}\"; fi; "
         ""
         "has() { command -v \"$1\" >/dev/null 2>&1; }; "
         ""
@@ -2664,10 +2702,7 @@ void MainWindow::speakText(const QString& text, bool force) {
         "try_spdsay() { "
         "  local text=\"$1\"; "
         "  has spd-say || return 1; "
-        "  if [[ -n \"$voice\" ]]; then "
-        "    spd-say \"--wait\" \"--rate=$rate\" \"--voice=$voice\" \"$text\" >/dev/null 2>&1; return $?; "
-        "  fi; "
-        "  spd-say \"--wait\" \"--rate=$rate\" \"$text\" >/dev/null 2>&1; return $?; "
+        "  spd-say \"--wait\" \"--rate=10\" \"$text\" >/dev/null 2>&1; return $?; "
         "}; "
         ""
         "try_espeak_ng() { "
@@ -2702,10 +2737,10 @@ void MainWindow::speakText(const QString& text, bool force) {
         "while IFS= read -r line; do "
         "  [[ -n \"$line\" ]] || continue; "
         "  if ! speak_once \"$line\"; then all_ok=1; break; fi; "
-        "  if [[ $first -eq 0 && \"$pause_ms\" -gt 0 ]]; then sleep $(awk \"BEGIN { printf \"%.3f\", $pause_ms/1000 }\"); fi; "
+        "  if [[ $first -eq 0 && \"$pause_ms\" -gt 0 ]]; then sleep \"$(printf '%.3f' \"${pause_ms}e-3\")\"; fi; "
         "  first=0; "
         "done <<< \"$text_block\"; "
-        "rm -f \"$tts_file\" "
+        "rm -f \"$tts_file\"; "
         "exit $all_ok";
 
     QTemporaryFile ttsFile(QDir::tempPath() + "/codebeat_tts_XXXXXX.txt");
@@ -2728,6 +2763,7 @@ void MainWindow::speakText(const QString& text, bool force) {
             rootDir + QStringLiteral("/.venv/bin/python"),
             rootDir + QStringLiteral("/../.venv/bin/python3"),
             rootDir + QStringLiteral("/../.venv/bin/python3.13"),
+            QStringLiteral("/usr/bin/python3"),
         };
         for (const QString& candidate : piperCandidates) {
             if (QFileInfo::exists(candidate) && QFileInfo(candidate).isExecutable()) {
@@ -2739,6 +2775,12 @@ void MainWindow::speakText(const QString& text, bool force) {
     speechProc->start("bash", {
         "-lc",
         ttsScript,
+        // bash -c assigns the first arg after the script to $0, so a dummy
+        // name is required for $1..$11 to line up. WITHOUT it every arg was
+        // shifted by one: cat "$1" read the rate number (no audio ever) and
+        // the script's final rm -f "$9" DELETED the Piper binary — the
+        // mystery process eating .venv/bin launchers on every spoken reply.
+        QStringLiteral("codebeat-tts"),
         ttsFile.fileName(),
         QString::number(std::clamp(tts_rate_, 80, 260)),
         tts_voice_,
@@ -2748,7 +2790,8 @@ void MainWindow::speakText(const QString& text, bool force) {
         QString::number(tts_piper_speaker_),
         QString::number(std::clamp(tts_pause_ms_, 0, 400)),
         ttsFile.fileName(),
-        piperBin
+        piperBin,
+        venvSitePackages()
     });
     if (!speechProc->waitForStarted(800)) {
         if (speechProc == activeSpeechProcess_) {
@@ -3199,6 +3242,10 @@ void MainWindow::startVoiceCapture() {
     proc->setWorkingDirectory(rootDir);
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("CODEBEAT_VOICE_ONCE_TIMEOUT_S", "60");
+    if (const QString sp = venvSitePackages(); !sp.isEmpty()) {
+        const QString existing = env.value("PYTHONPATH");
+        env.insert("PYTHONPATH", existing.isEmpty() ? sp : sp + ":" + existing);
+    }
     proc->setProcessEnvironment(env);
     activeVoiceProcess_ = proc;
     voiceCaptureInProgress_ = true;
@@ -3466,6 +3513,14 @@ void MainWindow::startVoiceServer() {
     const QString rootDir = codebeatRootDir();
     auto* proc = new QProcess(this);
     proc->setWorkingDirectory(rootDir);
+    {
+        auto env = QProcessEnvironment::systemEnvironment();
+        if (const QString sp = venvSitePackages(); !sp.isEmpty()) {
+            const QString existing = env.value("PYTHONPATH");
+            env.insert("PYTHONPATH", existing.isEmpty() ? sp : sp + ":" + existing);
+        }
+        proc->setProcessEnvironment(env);
+    }
     const QString overrideCmd = qEnvironmentVariable("CODEBEAT_VOICE_SERVER_CMD").trimmed();
     if (!overrideCmd.isEmpty()) {
         proc->setProgram(overrideCmd);
