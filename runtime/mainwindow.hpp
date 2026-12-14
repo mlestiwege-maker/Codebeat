@@ -183,6 +183,7 @@ private:
     QString handleToolCall(const QString& toolName, const QString& arguments);
     QString takeScreenshotAndAnalyze(const QString& question) const;
     QString resolvePythonBin() const;
+    void ensureVenvLaunchers();
     QString ownerDisplayName() const;
     QString profilePath() const;
     QJsonObject loadProfile() const;

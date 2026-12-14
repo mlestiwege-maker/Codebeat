@@ -99,6 +99,16 @@ CompanionClient::CompanionClient(QObject* parent) : QObject(parent) {
     audioOutput_ = new QAudioOutput(this);
     player_ = new QMediaPlayer(this);
     player_->setAudioOutput(audioOutput_);
+    connect(player_, &QMediaPlayer::errorOccurred, this,
+            [this](QMediaPlayer::Error, const QString& errorString) {
+                setStatus(QStringLiteral("Playback error: %1").arg(errorString));
+            });
+    connect(player_, &QMediaPlayer::mediaStatusChanged, this,
+            [this](QMediaPlayer::MediaStatus status) {
+                if (status == QMediaPlayer::EndOfMedia && !busy_) {
+                    setStatus(QStringLiteral("✓ Connected to Codebeat"));
+                }
+            });
 #endif
     // Restore last paired PC from settings.
     QSettings settings;
@@ -1009,6 +1019,7 @@ void CompanionClient::speakText(const QString& text) {
         f.close();
         player_->stop();
         player_->setSource(QUrl::fromLocalFile(path));
+        setStatus(QStringLiteral("🔊 Speaking…"));
         player_->play();
     });
 #else

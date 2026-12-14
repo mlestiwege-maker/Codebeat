@@ -1170,6 +1170,39 @@ QString MainWindow::ownerDisplayName() const {
     return QStringLiteral("Owner");
 }
 
+void MainWindow::ensureVenvLaunchers() {
+    // The .venv launchers (python/python3/piper) keep disappearing on this
+    // machine (cleanup/antivirus interference). Recreate them at startup so
+    // voice/STT/TTS never silently die because a symlink vanished.
+    const QString binDir = codebeatRootDir() + QStringLiteral("/.venv/bin");
+    if (!QDir(binDir).exists()) {
+        return;
+    }
+    auto ensureLink = [&binDir](const QString& name, const QString& target) {
+        const QString link = binDir + QLatin1Char('/') + name;
+        if (!QFileInfo::exists(link)) {
+            QFile::link(target, link);
+        }
+    };
+    ensureLink(QStringLiteral("python3"), QStringLiteral("/usr/bin/python3"));
+    ensureLink(QStringLiteral("python"), QStringLiteral("python3"));
+    const QString piperScript = binDir + QStringLiteral("/piper");
+    const QString piperTtsScript = binDir + QStringLiteral("/piper-tts");
+    if (!QFileInfo::exists(piperScript) && !QFileInfo::exists(piperTtsScript)) {
+        QFile f(piperScript);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            f.write(QStringLiteral("#!/bin/sh\nexec \"%1\" -m piper \"$@\"\n")
+                        .arg(binDir + QStringLiteral("/python3"))
+                        .toUtf8());
+            f.close();
+            QFile::setPermissions(piperScript,
+                                  QFileDevice::ReadOwner | QFileDevice::WriteOwner |
+                                      QFileDevice::ExeOwner | QFileDevice::ExeUser |
+                                      QFileDevice::ExeGroup | QFileDevice::ExeOther);
+        }
+    }
+}
+
 QString MainWindow::resolvePythonBin() const {
     const QString rootDir = codebeatRootDir();
 
@@ -2660,6 +2693,7 @@ void MainWindow::speakText(const QString& text, bool force) {
         const QString rootDir = codebeatRootDir();
         const QStringList piperCandidates = {
             rootDir + QStringLiteral("/.venv/bin/piper"),
+            rootDir + QStringLiteral("/.venv/bin/piper-tts"),
             rootDir + QStringLiteral("/.venv/bin/python3"),
             rootDir + QStringLiteral("/.venv/bin/python3.13"),
             rootDir + QStringLiteral("/.venv/bin/python"),
@@ -5495,6 +5529,7 @@ if (lowered == "charts" || lowered == "list charts") {
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     ensureKnowledgeLoaded();
+    ensureVenvLaunchers();
     loadSafetyPolicy();
     loadWakeAliases();
 
