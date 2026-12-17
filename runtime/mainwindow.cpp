@@ -8355,6 +8355,28 @@ void MainWindow::appendWorklogEntry(const QString& windowTitle, const QString& o
     worklogCaptureInProgress_ = false;
     const QString path = codebeatRootDir() + "/data/processed/worklog.jsonl";
     QDir().mkpath(codebeatRootDir() + "/data/processed");
+    // Rotation cap: the journal appends forever otherwise. Beyond ~2 MB keep
+    // only the newest 2000 entries (the panel only ever shows today's).
+    {
+        const QFileInfo existing(path);
+        if (existing.exists() && existing.size() > 2000000) {
+            QFile rf(path);
+            if (rf.open(QIODevice::ReadOnly | QIODevice::Text)) {
+                const QStringList lines = QString::fromUtf8(rf.readAll()).split('\n', Qt::SkipEmptyParts);
+                rf.close();
+                if (lines.size() > 2000) {
+                    QFile wf(path);
+                    if (wf.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate)) {
+                        for (int i = lines.size() - 2000; i < lines.size(); ++i) {
+                            wf.write(lines.at(i).toUtf8());
+                            wf.write("\n");
+                        }
+                        wf.close();
+                    }
+                }
+            }
+        }
+    }
     QJsonObject entry;
     entry.insert(QStringLiteral("ts"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     entry.insert(QStringLiteral("window"), windowTitle);
