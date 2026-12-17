@@ -394,6 +394,7 @@ private:
     QString last_voice_label_{"unknown"};
     QString last_voice_role_{"unknown"};
     bool current_send_from_voice_{false};
+    bool mainWindowDestroying_{false};
     bool pending_from_voice_{false};
     bool queued_from_voice_{false};
     bool voice_identity_refresh_in_progress_{false};

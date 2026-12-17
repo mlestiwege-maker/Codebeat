@@ -2637,6 +2637,9 @@ void MainWindow::speakText(const QString& text, bool force) {
 
     QObject::connect(speechProc, &QProcess::finished, this,
                      [this, speechProc](int exitCode, QProcess::ExitStatus) {
+                         if (mainWindowDestroying_) {
+                             return;
+                         }
                          qInfo() << "[tts] speech finished, exitCode:" << exitCode;
                          if (speechProc == activeSpeechProcess_) {
                             activeSpeechProcess_ = nullptr;
@@ -2650,6 +2653,9 @@ void MainWindow::speakText(const QString& text, bool force) {
 
     QObject::connect(speechProc, &QProcess::errorOccurred, this,
                      [this, speechProc](QProcess::ProcessError procError) {
+                         if (mainWindowDestroying_) {
+                             return;
+                         }
                          qWarning() << "[tts] speech process error:" << procError;
                          if (speechProc == activeSpeechProcess_) {
                             activeSpeechProcess_ = nullptr;
@@ -3470,7 +3476,17 @@ MainWindow::~MainWindow() {
     // Flush the active conversation and stop the streaming recognizer
     // cleanly instead of letting Qt destroy its QProcess while the
     // Python child is still running.
+    mainWindowDestroying_ = true;
     saveChat();
+    if (activeSpeechProcess_ != nullptr) {
+        // Disconnect BEFORE teardown: QProcess destruction emits
+        // errorOccurred, and speakText's lambda touches widgets that may
+        // already be dying — that was the 2026-12-14 SIGSEGV on close.
+        QObject::disconnect(activeSpeechProcess_, nullptr, this, nullptr);
+        activeSpeechProcess_->kill();
+        activeSpeechProcess_->waitForFinished(500);
+        activeSpeechProcess_ = nullptr;
+    }
     stopVoiceServer();
 }
 
@@ -3610,6 +3626,7 @@ void MainWindow::stopVoiceServer() {
     if (proc == nullptr) {
         return;
     }
+    QObject::disconnect(proc, nullptr, this, nullptr);
     if (proc->state() != QProcess::NotRunning) {
         proc->closeWriteChannel();
         proc->terminate();
@@ -3921,7 +3938,7 @@ void MainWindow::showChatMessageMenu(const QPoint& pos) {
         const QString userText = regenAct->property("userText").toString();
         const int truncatePos = regenAct->property("truncatePos").toInt();
         QTextCursor sel(chatView_->document());
-        sel.setPosition(truncatePos);
+        sel.setPosition(std::min(truncatePos, chatView_->document()->characterCount()));
         sel.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
         sel.removeSelectedText();
         input_->setPlainText(userText);
@@ -3936,7 +3953,7 @@ void MainWindow::showChatMessageMenu(const QPoint& pos) {
         }
         const int truncatePos = editAct->property("truncatePos").toInt();
         QTextCursor sel(chatView_->document());
-        sel.setPosition(truncatePos);
+        sel.setPosition(std::min(truncatePos, chatView_->document()->characterCount()));
         sel.movePosition(QTextCursor::End, QTextCursor::KeepAnchor);
         sel.removeSelectedText();
         input_->setPlainText(edited.trimmed());
@@ -9992,13 +10009,25 @@ void MainWindow::onOllamaReplyReady() {
             QTextDocument* doc = chatView_->document();
             QTextCursor probe(doc);
             QTextCursor last;
-            while (true) {
+            const int docLength = doc->characterCount();
+            int searchGuard = 0;
+            while (searchGuard++ < 100) {
                 QTextCursor found = doc->find(QStringLiteral("Replying…"), probe);
                 if (found.isNull()) {
                     break;
                 }
                 last = found;
-                probe.setPosition(found.position() + found.selectedText().size());
+                const int nextPos = found.position() + found.selectedText().size();
+                // Marker at the very end of the document (e.g. Ollama died
+                // mid-stream, leaving no streamed text after the marker):
+                // nextPos can exceed the document length, and a failed
+                // setPosition leaves the probe unmoved — find then returns
+                // the same match forever, freezing the UI thread (224k
+                // warnings on 2026-12-17). Break instead of advancing.
+                if (nextPos <= found.position() || nextPos > docLength) {
+                    break;
+                }
+                probe.setPosition(nextPos);
             }
             if (!last.isNull()) {
                 QTextCursor sel(last.block());
